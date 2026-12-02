@@ -3,6 +3,7 @@ from fastapi import FastAPI, Request, Query, Depends, HTTPException
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse, RedirectResponse, FileResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 import uvicorn
 import json
@@ -9891,7 +9892,10 @@ async def reading_time_log(request: Request):
     entries = body.get("entries", [])
     if not isinstance(entries, list):
         return JSONResponse({"ok": False, "error": "entries must be a list"}, status_code=400)
-    return JSONResponse({"ok": True, "taken": auth.record_reading_time(username, entries)})
+    # Load + rewrite of the whole user file runs in a worker thread, NOT on the event loop: on 2026-12-02 this handler sat in
+    # the loop for 8.5 s (user data read back from swap) and every other request, page images included, waited behind it.
+    taken = await run_in_threadpool(auth.record_reading_time, username, entries)
+    return JSONResponse({"ok": True, "taken": taken})
 
 
 @app.get("/api/reading/stats")
