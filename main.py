@@ -106,9 +106,11 @@ async def lifespan(app):
     debug_log.start_sampler()
     task = asyncio.create_task(periodic_library_rescan())
     integrity_task = asyncio.create_task(run_integrity_check_loop())
+    cleanup_task = asyncio.create_task(idle_memory_cleanup_loop())
     yield
     task.cancel()
     integrity_task.cancel()
+    cleanup_task.cancel()
 
 app = FastAPI(lifespan=lifespan)
 
@@ -209,6 +211,45 @@ app.add_middleware(debug_log.RequestLogMiddleware)
 def is_idle(threshold_seconds: int = 1200) -> bool:
     """No session/token-authenticated request in the last `threshold_seconds` (default 20 min)."""
     return (time.time() - last_activity_ts) >= threshold_seconds
+
+
+# ── IDLE MEMORY CLEANUP (2026-12-02) ──
+# The containers run with swap OFF (--memory-swap = --memory, see CLAUDE.md Deploy): everything Kinsho holds stays in
+# RAM, so nothing ever has to come back from swap (8.5 s freeze in the reader that day). In return it gives back what
+# is only useful while someone reads: the page/thumbnail byte caches. They refill on their own on the next request
+# (the manga page already asks for the first pages of the chapter you're on). Runs once per idle period.
+IDLE_CLEANUP_AFTER_SECONDS = 10 * 60
+_idle_cleanup_done_for: float = 0.0
+
+
+def _idle_memory_cleanup() -> str:
+    freed = 0
+    for cache in (_archive_page_cache, _pdf_page_cache, _epub_page_cache, _thumb_cache):
+        freed += sum(len(v) for v in list(cache.values()) if isinstance(v, (bytes, bytearray)))
+        cache.clear()
+    import gc
+    gc.collect()
+    trimmed = ""
+    try:   # hand freed heap back to the OS (glibc only; python:slim is glibc)
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+        trimmed = ", heap trimmed"
+    except Exception:
+        pass
+    return f"{freed / 1e6:.1f} MB of cached pages dropped{trimmed}"
+
+
+async def idle_memory_cleanup_loop():
+    global _idle_cleanup_done_for
+    while True:
+        await asyncio.sleep(60)
+        try:
+            if not is_idle(IDLE_CLEANUP_AFTER_SECONDS) or _idle_cleanup_done_for == last_activity_ts:
+                continue
+            _idle_cleanup_done_for = last_activity_ts
+            print(f"[Memory] Idle {IDLE_CLEANUP_AFTER_SECONDS // 60} min: {await asyncio.to_thread(_idle_memory_cleanup)}.")
+        except Exception as e:
+            print(f"[Memory] Idle cleanup failed: {e}")
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
@@ -1794,8 +1835,9 @@ def _get_open_archive(archive_path: str):
 
 def _cached_archive_page(archive_path: str, entry_name: str) -> bytes | None:
     key = (archive_path, entry_name)
-    if key in _archive_page_cache:
-        return _archive_page_cache[key]
+    hit = _archive_page_cache.get(key)   # .get, not `in` + [key]: _idle_memory_cleanup may empty the dict in between
+    if hit is not None:
+        return hit
     arc = _get_open_archive(archive_path)
     if arc is None:
         return None
@@ -1850,8 +1892,9 @@ def _pdf_bucket(w: int) -> int:
 
 def _cached_pdf_page(pdf_path: str, page_index: int, scale: float = 1.5, width: int = 0) -> bytes | None:
     key = (pdf_path, page_index, scale if not width else ("w", width))
-    if key in _pdf_page_cache:
-        return _pdf_page_cache[key]
+    hit = _pdf_page_cache.get(key)
+    if hit is not None:
+        return hit
     if not PDF_SUPPORT:
         return None
     try:
@@ -1978,8 +2021,9 @@ _epub_page_cache: dict = {}
 
 def _cached_epub_page(epub_path: str, entry_name: str) -> bytes | None:
     key = (epub_path, entry_name)
-    if key in _epub_page_cache:
-        return _epub_page_cache[key]
+    hit = _epub_page_cache.get(key)
+    if hit is not None:
+        return hit
     try:
         arc = zipfile.ZipFile(epub_path, 'r')
         with arc:
@@ -9750,8 +9794,9 @@ def _get_cached_thumb(library_id: int, manga_id: str, source_id: str, page_index
     if this exact page was already generated this session, generated fresh
     otherwise."""
     key = (library_id, manga_id, source_id, page_index)
-    if key in _thumb_cache:
-        return _thumb_cache[key]
+    hit = _thumb_cache.get(key)
+    if hit is not None:
+        return hit
     thumb_bytes = _generate_thumb_bytes(source_type, source_path, page_index, prefix)
     if thumb_bytes:
         if len(_thumb_cache) >= _THUMB_CACHE_MAX:
