@@ -9638,7 +9638,7 @@ def download_volume(request: Request, library_id: int, manga_id: str, volume_id:
 
 # ── ERASE AN AREA IN LATER CHAPTERS (admin; reader cog -> "Erase area", 2026-12-05) ─────────────────────────────
 # The reader sends the drawn rectangles in page pixels; each one (several pieces when it crosses page seams in long
-# strip) becomes a reference image, and area_remove.process_folder fills every match in the unit the selection
+# strip) becomes a reference image, and area_remove.process_units fills every match in the unit the selection
 # starts in and in every later unit. Loose folders only (both live instances are 100% loose; PDF / EPUB / archives
 # are counted as skipped). One job at a time, in a thread; changed pages are backed up under
 # {data_path}/area_remove_backup/. Afterwards each changed unit's stored mtime follows its folder, so the reader's
@@ -9661,26 +9661,40 @@ def _area_job_run(library_id: int, manga: dict, is_volume: bool, unit_ids: list,
         dims = load_manga_dims(library_id, manga["name"])
         bucket = dims.get("volumes" if is_volume else "chapters") or {}
         root = os.path.normpath(manga.get("path") or "")
+        # Consecutive folder units are searched as ONE strip (area_remove.process_units): the reader shows chapters
+        # back to back and a logo often starts on a chapter's last page and ends on the next one's first page.
+        # A unit that is not a folder of images breaks the strip (its pages aren't between the others on disk).
+        runs, run = [], []
         for uid in unit_ids:
             unit = bucket.get(uid) or {}
             path = unit.get("path") or ""
-            with _area_job_lock:
-                _area_job["unit"] = unit.get("name", uid)
             if unit.get("source") != "loose" or not os.path.isdir(path):
                 with _area_job_lock:
                     _area_job["skipped_units"] += 1
+                if run:
+                    runs.append(run)
+                    run = []
                 continue
-            root_mtime = os.path.getmtime(path) if os.path.normpath(path) == root else None
-            n, seen = _ar.process_folder(path, refs, os.path.join(backup_root, os.path.basename(path) or "pages"),
-                                         should_stop=lambda: _area_job.get("stop"))
-            if root_mtime is not None and n:
-                os.utime(path, (time.time(), root_mtime))     # the manga folder itself: keep Last Updated
-            if n:
-                changed_units.append(uid)
+            run.append((uid, path, os.path.join(backup_root, os.path.basename(path) or "pages")))
+        if run:
+            runs.append(run)
+
+        def on_page(uid, _ui):
             with _area_job_lock:
-                _area_job["pages_done"] += seen
-                _area_job["pages_changed"] += n
-                _area_job["units_changed"] += 1 if n else 0
+                _area_job["unit"] = (bucket.get(uid) or {}).get("name", uid)
+                _area_job["pages_done"] += 1
+
+        for run in runs:
+            root_mtimes = {uid: os.path.getmtime(path) for uid, path, _b in run if os.path.normpath(path) == root}
+            changed, _seen = _ar.process_units(run, refs, should_stop=lambda: _area_job.get("stop"), on_page=on_page)
+            for uid, n in changed.items():
+                if uid in root_mtimes:
+                    path = next(p for u, p, _b in run if u == uid)
+                    os.utime(path, (time.time(), root_mtimes[uid]))     # the manga folder itself: keep Last Updated
+                changed_units.append(uid)
+                with _area_job_lock:
+                    _area_job["pages_changed"] += n
+                    _area_job["units_changed"] += 1
             if _area_job.get("stop"):
                 break
     except Exception as e:

@@ -459,29 +459,43 @@ def _gray(img):
 
 
 def process_folder(folder, refs, backup_dir, should_stop=lambda: False):
-    """Search every page of one loose folder for the reference images and fill the hits. Returns
-    (pages_changed, pages_seen). A changed page is copied into backup_dir first, then replaced atomically."""
-    files = page_files(folder)
-    if not refs or not files:
-        return 0, len(files)
+    """One loose folder on its own (see process_units). Returns (pages_changed, pages_seen)."""
+    changed, seen = process_units([(None, folder, backup_dir)], refs, should_stop)
+    return sum(changed.values()), seen
+
+
+def process_units(units, refs, should_stop=lambda: False, on_page=None):
+    """Search the pages of several loose folders as ONE continuous strip, in the order given (the reader shows
+    chapters back to back, so a logo can start at the bottom of a chapter's last page and end on the next
+    chapter's first page; searching folder by folder missed every such hit). units: [(key, folder, backup_dir)].
+    A changed page is copied into its own folder's backup_dir first, then replaced atomically.
+    on_page(key, unit_index) is called before each page. Returns ({key: pages_changed}, pages_seen)."""
+    seq = []         # (unit index, file name)
+    for ui, (_key, folder, _bak) in enumerate(units):
+        seq.extend((ui, f) for f in page_files(folder))
+    changed = {}
+    if not refs or not seq:
+        return changed, len(seq)
     max_ref_h = max(r.shape[0] for r in refs)
-    loaded = {}      # index -> [img, original_mode, changed]
-    changed_count = 0
+    loaded = {}      # sequence index -> [img, original_mode, changed]
+
+    def path_of(i):
+        return os.path.join(units[seq[i][0]][1], seq[i][1])
 
     def load(i):
         if i not in loaded:
-            img, mode = _open_rgb(os.path.join(folder, files[i]))
+            img, mode = _open_rgb(path_of(i))
             loaded[i] = [img, mode, False]
         return loaded[i]
 
     def flush(i):
-        nonlocal changed_count
         ent = loaded.pop(i, None)
         if not ent or not ent[2]:
             return
-        src = os.path.join(folder, files[i])
+        key, _folder, backup_dir = units[seq[i][0]]
+        src = path_of(i)
         os.makedirs(backup_dir, exist_ok=True)
-        bak = os.path.join(backup_dir, files[i])
+        bak = os.path.join(backup_dir, seq[i][1])
         if not os.path.exists(bak):
             shutil.copy2(src, bak)
         tmp = src + TMP_SUFFIX
@@ -491,11 +505,15 @@ def process_folder(folder, refs, backup_dir, should_stop=lambda: False):
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
-        changed_count += 1
+        changed[key] = changed.get(key, 0) + 1
 
-    for i, name in enumerate(files):
+    seen = 0
+    for i, (ui, name) in enumerate(seq):
         if should_stop():
             break
+        if on_page:
+            on_page(units[ui][0], ui)
+        seen += 1
         if os.path.splitext(name)[1].lower() == '.gif':
             flush(i)
             continue
@@ -505,7 +523,7 @@ def process_folder(folder, refs, backup_dir, should_stop=lambda: False):
         h_cur, w_cur = gray.shape
         ext_gray = gray
         nxt = None
-        if i + 1 < len(files) and os.path.splitext(files[i + 1])[1].lower() != '.gif':
+        if i + 1 < len(seq) and os.path.splitext(seq[i + 1][1])[1].lower() != '.gif':
             nxt = load(i + 1)
             if nxt[0].width == w_cur:
                 rows = min(max_ref_h - 1, nxt[0].height)
@@ -536,4 +554,4 @@ def process_folder(folder, refs, backup_dir, should_stop=lambda: False):
         flush(i)
     for i in list(loaded):
         flush(i)
-    return changed_count, len(files)
+    return changed, seen
