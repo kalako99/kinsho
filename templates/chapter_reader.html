@@ -4960,8 +4960,9 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     saveReaderSettings();
   }
 
-  settingsModeLongStrip.addEventListener('click', () => applyMode('long-strip'));
-  settingsModeSingle.addEventListener('click',    () => applyMode('single-page'));
+  // a tap on the mode that's already on does nothing (rebuilding it sent the reader back to the first loaded page)
+  settingsModeLongStrip.addEventListener('click', () => { if (readerSettings.mode !== 'long-strip') applyMode('long-strip'); });
+  settingsModeSingle.addEventListener('click',    () => { if (readerSettings.mode !== 'single-page') applyMode('single-page'); });
 
   // Padding toggle
   settingsPaddingToggle.addEventListener('change', () => {
@@ -8797,6 +8798,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       }
       return out.sort((a, b) => a.idx - b.idx);
     }
+    const SNAP = 10;
     function toParts(r, boxes) {
       const parts = [];
       for (const b of boxes) {
@@ -8804,10 +8806,18 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
         const y0 = Math.max(r.y, b.top),  y1 = Math.min(r.y + r.h, b.top + b.height);
         if (x1 - x0 < 1 || y1 - y0 < 1) continue;
         const sx = b.nat.w / b.width, sy = b.nat.h / b.height;
+        // an edge drawn within SNAP screen px of the page's edge goes to the edge: logos often touch it, and a
+        // finger rarely starts exactly on it (a sliver of the logo was left there)
+        let px0 = Math.round((x0 - b.left) * sx), py0 = Math.round((y0 - b.top) * sy);
+        let px1 = Math.round((x1 - b.left) * sx), py1 = Math.round((y1 - b.top) * sy);
+        if (px0 <= SNAP * sx) px0 = 0;
+        if (py0 <= SNAP * sy) py0 = 0;
+        if (b.nat.w - px1 <= SNAP * sx) px1 = b.nat.w;
+        if (b.nat.h - py1 <= SNAP * sy) py1 = b.nat.h;
         parts.push({ unit_id: b.e.chapterId, page_idx: b.e.localIdx,
-                     x: Math.round((x0 - b.left) * sx), y: Math.round((y0 - b.top) * sy),
-                     w: Math.round((x1 - x0) * sx), h: Math.round((y1 - y0) * sy),
-                     _s: { left: x0, top: y0, width: x1 - x0, height: y1 - y0 } });     // on screen (preview only)
+                     x: px0, y: py0, w: px1 - px0, h: py1 - py0,
+                     _s: { left: b.left + px0 / sx, top: b.top + py0 / sy,                  // on screen (preview only)
+                           width: (px1 - px0) / sx, height: (py1 - py0) / sy } });
       }
       return parts;
     }
