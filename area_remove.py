@@ -464,18 +464,27 @@ def process_folder(folder, refs, backup_dir, should_stop=lambda: False):
     return sum(changed.values()), seen
 
 
-def process_units(units, refs, should_stop=lambda: False, on_page=None):
+def process_units(units, refs, should_stop=lambda: False, on_page=None, edge_pages=None):
     """Search the pages of several loose folders as ONE continuous strip, in the order given (the reader shows
     chapters back to back, so a logo can start at the bottom of a chapter's last page and end on the next
     chapter's first page; searching folder by folder missed every such hit). units: [(key, folder, backup_dir)].
     A changed page is copied into its own folder's backup_dir first, then replaced atomically.
-    on_page(key, unit_index) is called before each page. Returns ({key: pages_changed}, pages_seen)."""
+    on_page(key, unit_index) is called before each page. edge_pages=k: only the first k and last k pages of each
+    unit are searched (where scan-group logos sit, seams between chapters included: a chapter's last page is
+    still joined to the next chapter's first page); a hit that starts on a searched page may still run into the
+    page after it. Returns ({key: pages_changed}, pages_searched)."""
     seq = []         # (unit index, file name)
+    search = set()   # sequence indexes to search
     for ui, (_key, folder, _bak) in enumerate(units):
-        seq.extend((ui, f) for f in page_files(folder))
+        files = page_files(folder)
+        start = len(seq)
+        seq.extend((ui, f) for f in files)
+        for j in range(len(files)):
+            if not edge_pages or j < edge_pages or j >= len(files) - edge_pages:
+                search.add(start + j)
     changed = {}
     if not refs or not seq:
-        return changed, len(seq)
+        return changed, len(search)
     max_ref_h = max(r.shape[0] for r in refs)
     loaded = {}      # sequence index -> [img, original_mode, changed]
 
@@ -511,6 +520,9 @@ def process_units(units, refs, should_stop=lambda: False, on_page=None):
     for i, (ui, name) in enumerate(seq):
         if should_stop():
             break
+        if i not in search:
+            flush(i)          # it may have been changed by a hit running down from the page before
+            continue
         if on_page:
             on_page(units[ui][0], ui)
         seen += 1

@@ -1319,6 +1319,11 @@
     #eraseBar .eb-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #bbb; }
     #eraseBar button { border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08); color: #eee;
       border-radius: 8px; padding: 7px 12px; font-size: 0.82rem; cursor: pointer; white-space: nowrap; }
+    #eraseBar .eb-switch { display: inline-flex; align-items: center; gap: 7px; }
+    #eraseBar .eb-switch .sw { position: relative; width: 28px; height: 16px; border-radius: 8px; background: rgba(255,255,255,0.25); transition: background 0.15s; flex: none; }
+    #eraseBar .eb-switch .sw::after { content: ''; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; transition: transform 0.15s; }
+    #eraseBar .eb-switch[aria-pressed="true"] .sw { background: #ff4d6d; }
+    #eraseBar .eb-switch[aria-pressed="true"] .sw::after { transform: translateX(12px); }
     #eraseBar button.primary { background: #ff4d6d; border-color: #ff4d6d; color: #fff; font-weight: 600; }
     #eraseBar button:disabled { opacity: 0.4; cursor: default; }
     #settingsAdminTools .settings-mode-btn { width: 100%; justify-content: center; }
@@ -1607,6 +1612,7 @@
 <div id="eraseBar">
   <button type="button" id="eraseCancelBtn">Cancel</button>
   <span class="eb-text" id="eraseBarText">Drag over the logo or text to erase: it shows the result right away. Drag the dots to resize.</span>
+  <button type="button" id="eraseEdgesBtn" class="eb-switch" aria-pressed="false" title="Delete in all chapters: search only the first 2 and last 2 pages of each chapter (and the seams between chapters), where logos usually are"><span class="sw"></span>Only first &amp; last 2 pages</button>
   <button type="button" class="primary" id="eraseSaveBtn" disabled title="Save the erased areas on these pages only">Save</button>
   <button type="button" id="eraseGoBtn" disabled title="Find the selected areas on this page and in every later chapter and erase them all">Delete in all chapters</button>
 </div>
@@ -8822,13 +8828,27 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       return parts;
     }
 
+    // "Only first & last 2 pages": Delete in all chapters searches just each chapter's edges (remembered)
+    const edgesBtn = document.getElementById('eraseEdgesBtn');
+    const EDGES_KEY = 'kinsho_erase_edges_only';
+    const setEdges = on => edgesBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    setEdges(localStorage.getItem(EDGES_KEY) === '1');
+    edgesBtn.addEventListener('click', () => {
+      const on = edgesBtn.getAttribute('aria-pressed') !== 'true';
+      setEdges(on);
+      localStorage.setItem(EDGES_KEY, on ? '1' : '0');
+    });
+
     goBtn.addEventListener('click', async () => {
       if (running) return;
       const boxes = pageBoxes();
       const selections = rects.filter(r => r.w >= MIN && r.h >= MIN).map(r => toParts(r, boxes).map(stripScreen)).filter(p => p.length);
       if (!selections.length) { barText.textContent = 'The areas are ' + whyNoPage(rects[0] || { x: 0, y: 0, w: 0, h: 0 }); return; }
       const n = selections.length;
-      const ok = await kinshoConfirm(`Erase ${n === 1 ? 'this area' : 'these ' + n + ' areas'} wherever it appears, on this page and in every later chapter? The original pages are kept in a backup on the server.`, { ok: 'Erase', cancel: 'Back' });
+      const edgesOnly = edgesBtn.getAttribute('aria-pressed') === 'true';
+      const where = edgesOnly ? 'in the first 2 and last 2 pages of this chapter and every later chapter'
+                              : 'on this page and in every later chapter';
+      const ok = await kinshoConfirm(`Erase ${n === 1 ? 'this area' : 'these ' + n + ' areas'} wherever it appears, ${where}? The original pages are kept in a backup on the server.`, { ok: 'Erase', cancel: 'Back' });
       if (!ok) return;
       running = true;
       updateGo();
@@ -8836,7 +8856,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       let j = {};
       try {
         const res = await fetch(apiUrl(`/api/admin/area-remove/${libraryId}/${mangaId}`), {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ selections }),
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ selections, edges_only: edgesOnly }),
         });
         j = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(j.error || 'Could not start.');

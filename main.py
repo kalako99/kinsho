@@ -9654,7 +9654,8 @@ def _area_unit_pages(unit: dict) -> list:
     return area_remove.page_files(unit["path"])
 
 
-def _area_job_run(library_id: int, manga: dict, is_volume: bool, unit_ids: list, refs: list, backup_root: str):
+def _area_job_run(library_id: int, manga: dict, is_volume: bool, unit_ids: list, refs: list, backup_root: str,
+                  edge_pages=None):
     import area_remove as _ar
     changed_units = []
     try:
@@ -9686,7 +9687,8 @@ def _area_job_run(library_id: int, manga: dict, is_volume: bool, unit_ids: list,
 
         for run in runs:
             root_mtimes = {uid: os.path.getmtime(path) for uid, path, _b in run if os.path.normpath(path) == root}
-            changed, _seen = _ar.process_units(run, refs, should_stop=lambda: _area_job.get("stop"), on_page=on_page)
+            changed, _seen = _ar.process_units(run, refs, should_stop=lambda: _area_job.get("stop"), on_page=on_page,
+                                               edge_pages=edge_pages)
             for uid, n in changed.items():
                 if uid in root_mtimes:
                     path = next(p for u, p, _b in run if u == uid)
@@ -9732,6 +9734,7 @@ async def area_remove_start(request: Request, library_id: int, manga_id: str):
     selections = body.get("selections") or []
     if not selections or not all(isinstance(s, list) and s for s in selections):
         return JSONResponse({"error": "Draw at least one area first."}, status_code=400)
+    edge_pages = 2 if body.get("edges_only") else None     # the bar's "Only first & last 2 pages" switch
     manga_data = load_app_data().get("manga_data", {}).get(str(library_id)) or {}
     manga = next((m for m in manga_data.get("mangas", []) if m.get("id") == manga_id), None)
     if not manga:
@@ -9773,7 +9776,8 @@ async def area_remove_start(request: Request, library_id: int, manga_id: str):
     for uid in unit_ids:
         u = bucket[uid]
         if u.get("source") == "loose" and os.path.isdir(u.get("path") or ""):
-            total += len(u.get("filenames") or u.get("pages") or [])
+            npages = len(u.get("filenames") or u.get("pages") or [])
+            total += min(npages, 2 * edge_pages) if edge_pages else npages
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     safe_name = re.sub(r'[\\/:*?"<>|]', "_", manga["name"])[:80]
     backup_root = os.path.join(get_data_path() or ".", "area_remove_backup", f"{stamp} {safe_name}")
@@ -9784,8 +9788,9 @@ async def area_remove_start(request: Request, library_id: int, manga_id: str):
         _area_job.update({"running": True, "stop": False, "library_id": library_id, "manga_id": manga_id,
                           "manga": manga["name"], "unit": "", "units_total": len(unit_ids), "pages_total": total,
                           "pages_done": 0, "pages_changed": 0, "units_changed": 0, "skipped_units": 0,
-                          "error": None, "started_at": time.time(), "backup": backup_root})
-    threading.Thread(target=_area_job_run, args=(library_id, manga, is_volume, unit_ids, refs, backup_root),
+                          "error": None, "started_at": time.time(), "backup": backup_root,
+                          "edges_only": bool(edge_pages)})
+    threading.Thread(target=_area_job_run, args=(library_id, manga, is_volume, unit_ids, refs, backup_root, edge_pages),
                      daemon=True, name="area-remove").start()
     return JSONResponse({"ok": True, "units": len(unit_ids), "pages": total})
 
