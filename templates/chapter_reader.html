@@ -8676,6 +8676,12 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       closeSettingsPanel();
       showAll();                                   // frees the mouse if the reader had hidden / locked it
       document.body.classList.remove('cursor-hidden');
+      // ...but the reader's own bars go away: they don't auto-hide while the tool is open and the top one covers the
+      // page's top edge, where logos usually are (a tap on the page shows them again once the tool is closed)
+      topbar.classList.remove('visible');
+      fragProgress.classList.remove('visible');
+      document.getElementById('bottombar').classList.remove('visible');
+      barVisible = false;
       if (running) { bar.classList.add('open'); return; }
       clearRects();
       barText.textContent = HINT;
