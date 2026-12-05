@@ -14,6 +14,7 @@ import random
 import shutil
 import zipfile
 import tempfile
+import base64
 import io
 import uuid
 import secrets
@@ -9748,6 +9749,132 @@ async def area_remove_start(request: Request, library_id: int, manga_id: str):
     threading.Thread(target=_area_job_run, args=(library_id, manga, is_volume, unit_ids, refs, backup_root),
                      daemon=True, name="area-remove").start()
     return JSONResponse({"ok": True, "units": len(unit_ids), "pages": total})
+
+
+# Preview + Save of the exact drawn areas (user 2026-12-05: "show it deleted right away; Save changes only that;
+# Delete in all chapters is the other button"). Same fill as the search above (area_remove.fill_selection).
+def _area_ctx(request: Request, library_id: int, manga_id: str):
+    denied = auth.require_admin(request)
+    if denied:
+        return None, denied
+    username = auth.get_current_user(request)
+    if not auth.can_access_library(username, library_id):
+        return None, JSONResponse({"error": "Library not found"}, status_code=404)
+    manga_data = load_app_data().get("manga_data", {}).get(str(library_id)) or {}
+    manga = next((m for m in manga_data.get("mangas", []) if m.get("id") == manga_id), None)
+    if not manga:
+        return None, JSONResponse({"error": "Manga not found"}, status_code=404)
+    dims = load_manga_dims(library_id, manga["name"])
+    if auth.is_manga_blocked(username, dims.get("tags", [])):
+        return None, JSONResponse({"error": "Manga not found"}, status_code=404)
+    is_volume = is_volume_manga_type(manga, dims)
+    return (manga, dims.get("volumes" if is_volume else "chapters") or {}, is_volume), None
+
+
+def _area_page_path(bucket: dict, part: dict) -> tuple:
+    uid = str(part.get("unit_id"))
+    unit = bucket.get(uid)
+    if not unit or unit.get("source") != "loose" or not os.path.isdir(unit.get("path") or ""):
+        raise ValueError("This chapter is not a folder of images: only those can be edited.")
+    pages = _area_unit_pages(unit)
+    idx = int(part.get("page_idx", -1))
+    if not 0 <= idx < len(pages):
+        raise ValueError("Page not found.")
+    return uid, os.path.join(unit["path"], pages[idx])
+
+
+def _area_rect(part: dict) -> tuple:
+    return float(part["x"]), float(part["y"]), float(part["w"]), float(part["h"])
+
+
+@app.post("/api/admin/area-fill/preview/{library_id}/{manga_id}")
+async def area_fill_preview(request: Request, library_id: int, manga_id: str):
+    """One selection's parts -> the filled picture of each part (data URLs), nothing is saved."""
+    ctx, err = _area_ctx(request, library_id, manga_id)
+    if err:
+        return err
+    _manga, bucket, _ = ctx
+    parts = (await request.json()).get("parts") or []
+    if not parts or len(parts) > 6:
+        return JSONResponse({"error": "Nothing to preview."}, status_code=400)
+
+    def work():
+        imgs = []
+        for part in parts:
+            _uid, path = _area_page_path(bucket, part)
+            imgs.append(area_remove._open_rgb(path)[0])
+        crops = area_remove.fill_selection(imgs, [_area_rect(p) for p in parts])
+        out = []
+        for c in crops:
+            if c is None:
+                out.append(None)
+                continue
+            buf = io.BytesIO()
+            c.convert("RGB").save(buf, "JPEG", quality=90)
+            out.append("data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode())
+        return out
+
+    try:
+        return JSONResponse({"parts": await run_in_threadpool(work)})
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+
+
+@app.post("/api/admin/area-fill/{library_id}/{manga_id}")
+async def area_fill_save(request: Request, library_id: int, manga_id: str):
+    """Fill the drawn selections on their own pages only (backup first), then the units' stored mtime follows."""
+    ctx, err = _area_ctx(request, library_id, manga_id)
+    if err:
+        return err
+    manga, bucket, is_volume = ctx
+    selections = (await request.json()).get("selections") or []
+    if not selections or not all(isinstance(s, list) and s for s in selections):
+        return JSONResponse({"error": "Draw at least one area first."}, status_code=400)
+    with _area_job_lock:
+        if _area_job.get("running"):
+            return JSONResponse({"error": "An erase is running: wait for it to finish."}, status_code=409)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    safe_name = re.sub(r'[\\/:*?"<>|]', "_", manga["name"])[:80]
+    backup_root = os.path.join(get_data_path() or ".", "area_remove_backup", f"{stamp} {safe_name} (save)")
+
+    def work():
+        loaded = {}                                     # path -> [img, mode, uid]
+        for sel in selections:
+            keys = []
+            for part in sel:
+                uid, path = _area_page_path(bucket, part)
+                if path not in loaded:
+                    img, mode = area_remove._open_rgb(path)
+                    loaded[path] = [img, mode, uid]
+                keys.append(path)
+            imgs = [loaded[k][0] for k in keys]
+            area_remove.fill_selection(imgs, [_area_rect(p) for p in sel])
+            for k, im in zip(keys, imgs):               # a seam fill may have converted the second page
+                loaded[k][0] = im
+        root = os.path.normpath(manga.get("path") or "")
+        changed_units = set()
+        for path, (img, mode, uid) in loaded.items():
+            folder = os.path.dirname(path)
+            keep = os.path.getmtime(folder) if os.path.normpath(folder) == root else None
+            area_remove.save_page(img, mode, path, os.path.join(backup_root, os.path.basename(folder) or "pages"))
+            if keep is not None:
+                os.utime(folder, (time.time(), keep))
+            changed_units.add(uid)
+        fresh = load_manga_dims(library_id, manga["name"])
+        fb = fresh.get("volumes" if is_volume else "chapters") or {}
+        for uid in changed_units:
+            p = (fb.get(uid) or {}).get("path") or ""
+            if uid in fb and os.path.isdir(p):
+                fb[uid]["mtime"] = os.path.getmtime(p)
+        save_manga_dims(library_id, manga["name"], fresh)
+        return len(loaded)
+
+    try:
+        n = await run_in_threadpool(work)
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    print(f"[AreaFill] {manga['name']}: {n} page(s) saved, backup {backup_root}")
+    return JSONResponse({"ok": True, "pages_changed": n})
 
 
 @app.get("/api/admin/area-remove/status")

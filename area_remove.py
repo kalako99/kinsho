@@ -389,6 +389,49 @@ def build_reference(parts):
     return ref
 
 
+def fill_selection(images, parts):
+    """Fill one drawn selection exactly where it is (no search): the reader's preview and its Save.
+    images: list of PIL images (RGB/RGBA), one per part, top to bottom; parts: [(x, y, w, h), ...] in page pixels.
+    The images are changed in place. A selection that crosses one page seam (bottom rows of a page + top rows of the
+    next, same width and columns) is filled as one piece, like process_folder does; anything else part by part.
+    Returns the filled crop of every part (PIL images, same order), or None for a part that was empty."""
+    boxes = []
+    for img, (x, y, w, h) in zip(images, parts):
+        iw, ih = img.size
+        x0, y0 = max(0, int(round(x))), max(0, int(round(y)))
+        x1, y1 = min(iw, int(round(x + w))), min(ih, int(round(y + h)))
+        boxes.append((x0, y0, x1 - x0, y1 - y0) if x1 - x0 >= 1 and y1 - y0 >= 1 else None)
+    if (len(images) == 2 and all(boxes) and images[0].width == images[1].width
+            and boxes[0][0] == boxes[1][0] and boxes[0][2] == boxes[1][2]
+            and boxes[0][1] + boxes[0][3] >= images[0].height - 1 and boxes[1][1] <= 1):
+        (x, y0, w, h0), (_, _, _, h1) = boxes
+        h0 = images[0].height - y0                       # snap to the seam
+        if images[1].mode != images[0].mode:
+            images[1] = images[1].convert(images[0].mode)
+        _apply_boundary_fill(images[0], images[1], x, y0, w, h0 + boxes[1][1] + h1, h0, images[0].width)
+        boxes = [(x, y0, w, h0), (x, 0, w, boxes[1][1] + h1)]
+    else:
+        for img, b in zip(images, boxes):
+            if b and b[2] >= 2 and b[3] >= 2:
+                _smart_fill(ImageDraw.Draw(img), img.load(), b[0], b[1], b[2], b[3], img.width, img.height)
+    return [img.crop((b[0], b[1], b[0] + b[2], b[1] + b[3])) if b else None for img, b in zip(images, boxes)]
+
+
+def save_page(img, original_mode, path, backup_dir):
+    """Back up the original page (once) and replace it atomically with img."""
+    os.makedirs(backup_dir, exist_ok=True)
+    bak = os.path.join(backup_dir, os.path.basename(path))
+    if not os.path.exists(bak):
+        shutil.copy2(path, bak)
+    tmp = path + TMP_SUFFIX
+    try:
+        _save_like(img, original_mode, path, tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 def _open_rgb(path):
     with Image.open(path) as im:
         mode = im.mode
