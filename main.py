@@ -8648,6 +8648,30 @@ def _stash_other_half(entry: dict, cid: str, old: dict, new: dict):
     for k in [k for k, v in side.items() if (v.get("u") or "") < limit]:
         side.pop(k, None)
 
+def _mark_unit_completed(entry: dict, dims: dict, unit_id: str) -> None:
+    """A full read of a chapter / volume (an accepted chapter-time report: read in order to its last page) also marks it
+    read (user 2026-12-05: Capitalist Harem ch 3 was read to the end and timed, but never marked: the reader only marks a
+    chapter once you are 2 pages into the next one, and it was reopened at the next chapter's first page). Same fields as
+    save_reading_progress's completed_chapter_id."""
+    is_vol = unit_id in (dims.get("volumes") or {}) and unit_id not in (dims.get("chapters") or {})
+    bucket = (dims.get("volumes") if is_vol else dims.get("chapters")) or {}
+    if unit_id not in bucket:
+        return
+    ch = entry.setdefault("chapters", {}).setdefault(unit_id, {})
+    if ch.get("completed"):
+        return
+    ch["completed"] = True
+    ch["name"] = bucket[unit_id].get("name") or ch.get("name")
+    key = (lambda u: natural_sort_key(bucket[u].get("name", u))) if is_vol else (lambda u: chapter_sort_key(bucket[u].get("name", u)))
+    furthest = None
+    for u in sorted(bucket, key=key):
+        if entry["chapters"].get(u, {}).get("completed"):
+            furthest = u
+    f_key = "furthest_volume" if is_vol else "furthest_chapter"
+    entry[f_key] = furthest
+    entry[f_key + "_name"] = bucket[furthest].get("name") if furthest else None
+
+
 @app.post("/api/reading/chapter-time")
 async def post_chapter_time(request: Request):
     username = auth.get_current_user(request)
@@ -8752,6 +8776,7 @@ async def post_chapter_time(request: Request):
             return _reject("half-and-half: far from the average", seconds=round(chapter_secs), average=round(mean))
     prev = avg_times.get(unit_id)
     avg_times[unit_id] = chapter_secs if prev is None else (prev + chapter_secs) / 2
+    _mark_unit_completed(entry, dims, unit_id)
     page_time["total"] += sum(judged_times)
     page_time["pages"] += judged_weight
     if report_id:
