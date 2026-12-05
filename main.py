@@ -39,6 +39,7 @@ import epub_reader
 import auto_extract
 import volume_rename
 import debug_log
+import area_remove
 from fastapi.middleware.cors import CORSMiddleware
 
 # Before anything else prints -- see debug_log.py.
@@ -1613,33 +1614,29 @@ def series_position(dims: dict, entry: dict, is_volume_manga: bool) -> dict | No
     return {"percent": round(pos * 100 / total, 1), "name": buckets[last_id].get("name")}
 
 def tile_progress(manga: dict, dims: dict, history_entry: dict) -> float:
-    """The % on a manga tile: the same series position the detail page's
-    "last read" bar shows (user's request, 2026-10-26: a chapter count gave
-    29% on the tile next to 31.4% on the page, chapters differing in
-    length). Without a last read chapter/volume, falls back to: volumes,
-    pages read out of every volume's pages (a completed volume counts whole,
-    an unfinished one up to its resume page); chapters, completed chapters
-    out of all chapters (completed_chapter_count)."""
-    position = series_position(dims, history_entry, is_volume_manga_type(manga, dims))
-    if position:
-        return position["percent"]
-    if is_volume_manga_type(manga, dims):
-        volumes = dims.get("volumes") or {}
-        total = sum(len(v.get("pages", [])) for v in volumes.values())
-        if total <= 0:
-            return 0
-        read = 0
-        for vid, h in history_entry.get("chapters", {}).items():
-            pages = len(volumes.get(vid, {}).get("pages", []))
-            if h.get("completed"):
-                read += pages
-            elif h.get("last_page", 0) > 0:
-                read += min(h["last_page"] + 1, pages)
-        return min(100, read * 100 // total)
-    total = len(dims.get("chapters") or {})
-    if total <= 0:
+    """The % on a manga tile = how much of the WHOLE series the user has read (user's request, 2026-12-05), not
+    the Continue position the detail pages show (series_position): every completed chapter/volume counts all its
+    pages, an unfinished one up to its resume page, out of every unit's pages. A finished series stays at 100 until
+    new chapters arrive. Units without page counts count as one page each. 100 only when every unit is completed."""
+    buckets = dims.get("volumes" if is_volume_manga_type(manga, dims) else "chapters") or {}
+    if not buckets:
         return 0
-    return round(completed_chapter_count(history_entry) / total * 100)
+    hist = history_entry.get("chapters", {}) or {}
+    total = read = 0
+    all_done = True
+    for uid, unit in buckets.items():
+        pages = max(len(unit.get("pages") or []), 1)
+        total += pages
+        h = hist.get(uid) or {}
+        if h.get("completed"):
+            read += pages
+        else:
+            all_done = False
+            if h.get("last_page", 0) > 0:
+                read += min(h["last_page"] + 1, pages)
+    if all_done:
+        return 100
+    return min(99.9, round(read * 100 / total, 1))
 
 def find_comicinfo_for_manga(manga_path: str, dims: dict) -> dict | None:
     """
@@ -9612,6 +9609,154 @@ def download_chapter(request: Request, library_id: int, manga_id: str, chapter_i
 @app.get("/api/manga/{library_id}/{manga_id}/volume/{volume_id}/download")
 def download_volume(request: Request, library_id: int, manga_id: str, volume_id: str):
     return _unit_zip_response(request, library_id, manga_id, volume_id, True)
+
+# ── ERASE AN AREA IN LATER CHAPTERS (admin; reader cog -> "Erase area", 2026-12-05) ─────────────────────────────
+# The reader sends the drawn rectangles in page pixels; each one (several pieces when it crosses page seams in long
+# strip) becomes a reference image, and area_remove.process_folder fills every match in the unit the selection
+# starts in and in every later unit. Loose folders only (both live instances are 100% loose; PDF / EPUB / archives
+# are counted as skipped). One job at a time, in a thread; changed pages are backed up under
+# {data_path}/area_remove_backup/. Afterwards each changed unit's stored mtime follows its folder, so the reader's
+# ?v= page URLs change (no stale browser cache) and the next scan sees nothing new. Feature map: CLAUDE.md.
+_area_job_lock = threading.Lock()
+_area_job: dict = {"running": False}
+
+
+def _area_unit_pages(unit: dict) -> list:
+    names = unit.get("filenames")
+    if isinstance(names, list) and names:
+        return names
+    return area_remove.page_files(unit["path"])
+
+
+def _area_job_run(library_id: int, manga: dict, is_volume: bool, unit_ids: list, refs: list, backup_root: str):
+    import area_remove as _ar
+    changed_units = []
+    try:
+        dims = load_manga_dims(library_id, manga["name"])
+        bucket = dims.get("volumes" if is_volume else "chapters") or {}
+        root = os.path.normpath(manga.get("path") or "")
+        for uid in unit_ids:
+            unit = bucket.get(uid) or {}
+            path = unit.get("path") or ""
+            with _area_job_lock:
+                _area_job["unit"] = unit.get("name", uid)
+            if unit.get("source") != "loose" or not os.path.isdir(path):
+                with _area_job_lock:
+                    _area_job["skipped_units"] += 1
+                continue
+            root_mtime = os.path.getmtime(path) if os.path.normpath(path) == root else None
+            n, seen = _ar.process_folder(path, refs, os.path.join(backup_root, os.path.basename(path) or "pages"),
+                                         should_stop=lambda: _area_job.get("stop"))
+            if root_mtime is not None and n:
+                os.utime(path, (time.time(), root_mtime))     # the manga folder itself: keep Last Updated
+            if n:
+                changed_units.append(uid)
+            with _area_job_lock:
+                _area_job["pages_done"] += seen
+                _area_job["pages_changed"] += n
+                _area_job["units_changed"] += 1 if n else 0
+            if _area_job.get("stop"):
+                break
+    except Exception as e:
+        print(f"[AreaRemove] {manga.get('name')}: {e}")
+        with _area_job_lock:
+            _area_job["error"] = str(e)
+    finally:
+        try:
+            if changed_units:
+                fresh = load_manga_dims(library_id, manga["name"])
+                fb = fresh.get("volumes" if is_volume else "chapters") or {}
+                for uid in changed_units:
+                    p = (fb.get(uid) or {}).get("path") or ""
+                    if uid in fb and os.path.isdir(p):
+                        fb[uid]["mtime"] = os.path.getmtime(p)
+                save_manga_dims(library_id, manga["name"], fresh)
+        except Exception as e:
+            print(f"[AreaRemove] dims update failed: {e}")
+        with _area_job_lock:
+            _area_job["running"] = False
+            _area_job["finished_at"] = time.time()
+        print(f"[AreaRemove] {manga.get('name')}: {_area_job.get('pages_changed')} page(s) changed in "
+              f"{_area_job.get('units_changed')} unit(s), backup {backup_root}")
+
+
+@app.post("/api/admin/area-remove/{library_id}/{manga_id}")
+async def area_remove_start(request: Request, library_id: int, manga_id: str):
+    denied = auth.require_admin(request)
+    if denied:
+        return denied
+    username = auth.get_current_user(request)
+    if not auth.can_access_library(username, library_id):
+        return JSONResponse({"error": "Library not found"}, status_code=404)
+    body = await request.json()
+    selections = body.get("selections") or []
+    if not selections or not all(isinstance(s, list) and s for s in selections):
+        return JSONResponse({"error": "Draw at least one area first."}, status_code=400)
+    manga_data = load_app_data().get("manga_data", {}).get(str(library_id)) or {}
+    manga = next((m for m in manga_data.get("mangas", []) if m.get("id") == manga_id), None)
+    if not manga:
+        return JSONResponse({"error": "Manga not found"}, status_code=404)
+    dims = load_manga_dims(library_id, manga["name"])
+    if auth.is_manga_blocked(username, dims.get("tags", [])):
+        return JSONResponse({"error": "Manga not found"}, status_code=404)
+    is_volume = is_volume_manga_type(manga, dims)
+    bucket = dims.get("volumes" if is_volume else "chapters") or {}
+    order = sorted(bucket.keys(), key=lambda k: unit_sort_key(bucket[k].get("name", k), is_volume))
+
+    def build():
+        refs, first = [], None
+        for sel in selections:
+            pieces = []
+            for part in sel:
+                uid = str(part.get("unit_id"))
+                unit = bucket.get(uid)
+                if not unit or unit.get("source") != "loose" or not os.path.isdir(unit.get("path") or ""):
+                    raise ValueError("This chapter is not a folder of images: only those can be edited.")
+                pages = _area_unit_pages(unit)
+                idx = int(part.get("page_idx", -1))
+                if not 0 <= idx < len(pages):
+                    raise ValueError("Page not found.")
+                with Image.open(os.path.join(unit["path"], pages[idx])) as im:
+                    im.load()
+                    pieces.append((im.copy(), (float(part["x"]), float(part["y"]), float(part["w"]), float(part["h"]))))
+                pos = order.index(uid)
+                first = pos if first is None else min(first, pos)
+            refs.append(area_remove.build_reference(pieces))
+        return refs, first
+
+    try:
+        refs, first = await run_in_threadpool(build)
+    except (ValueError, KeyError, TypeError) as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    unit_ids = order[first:]
+    total = 0
+    for uid in unit_ids:
+        u = bucket[uid]
+        if u.get("source") == "loose" and os.path.isdir(u.get("path") or ""):
+            total += len(u.get("filenames") or u.get("pages") or [])
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    safe_name = re.sub(r'[\\/:*?"<>|]', "_", manga["name"])[:80]
+    backup_root = os.path.join(get_data_path() or ".", "area_remove_backup", f"{stamp} {safe_name}")
+    with _area_job_lock:
+        if _area_job.get("running"):
+            return JSONResponse({"error": "An erase is already running: wait for it to finish."}, status_code=409)
+        _area_job.clear()
+        _area_job.update({"running": True, "stop": False, "library_id": library_id, "manga_id": manga_id,
+                          "manga": manga["name"], "unit": "", "units_total": len(unit_ids), "pages_total": total,
+                          "pages_done": 0, "pages_changed": 0, "units_changed": 0, "skipped_units": 0,
+                          "error": None, "started_at": time.time(), "backup": backup_root})
+    threading.Thread(target=_area_job_run, args=(library_id, manga, is_volume, unit_ids, refs, backup_root),
+                     daemon=True, name="area-remove").start()
+    return JSONResponse({"ok": True, "units": len(unit_ids), "pages": total})
+
+
+@app.get("/api/admin/area-remove/status")
+def area_remove_status(request: Request):
+    denied = auth.require_admin(request)
+    if denied:
+        return denied
+    with _area_job_lock:
+        return JSONResponse({k: v for k, v in _area_job.items() if k != "stop"})
 
 @app.get("/api/manga/{library_id}/{manga_id}/chapter/{chapter_id}/page/{filename_or_index}", dependencies=[Depends(abort_if_disconnected)])
 def get_chapter_page(request: Request, library_id: int, manga_id: str, chapter_id: str, filename_or_index: str, scale: float = 1.5, w: int = 0):

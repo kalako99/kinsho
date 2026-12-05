@@ -1276,6 +1276,39 @@
       white-space: nowrap;
     }
 
+    /* ── ERASE AREA (admin lasso, 2026-12-05) ── */
+    #eraseOverlay { position: fixed; inset: 0; z-index: 900; display: none; touch-action: none; cursor: crosshair;
+      background: rgba(0,0,0,0.12); }
+    #eraseOverlay.open { display: block; }
+    .erase-rect { position: absolute; border: 2px solid #ff4d6d; background: rgba(255,77,109,0.16); box-sizing: border-box;
+      touch-action: none; cursor: move; }
+    .erase-rect .eh { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; touch-action: none; }
+    .erase-rect .eh::after { content: ''; position: absolute; left: 6px; top: 6px; width: 10px; height: 10px;
+      background: #fff; border: 2px solid #ff4d6d; border-radius: 50%; box-sizing: border-box; }
+    .erase-rect .eh.nw, .erase-rect .eh.se { cursor: nwse-resize; }
+    .erase-rect .eh.ne, .erase-rect .eh.sw { cursor: nesw-resize; }
+    .erase-rect .eh.n, .erase-rect .eh.s { cursor: ns-resize; }
+    .erase-rect .eh.e, .erase-rect .eh.w { cursor: ew-resize; }
+    .erase-rect .ex { position: absolute; right: -12px; top: -30px; width: 26px; height: 26px; border-radius: 50%;
+      border: none; background: #ff4d6d; color: #fff; font-size: 15px; line-height: 26px; padding: 0; cursor: pointer; }
+    #eraseBar { position: fixed; left: 0; right: 0; top: 0; z-index: 950; display: none; align-items: center; gap: 8px;
+      padding: 10px 12px; padding-top: max(10px, env(safe-area-inset-top)); background: rgba(10,10,14,0.92);
+      backdrop-filter: blur(6px); color: #eee; font-family: 'Segoe UI', sans-serif; font-size: 0.85rem; }
+    #eraseBar.open { display: flex; }
+    /* only the two buttons take presses: the rest of the bar lets a drag start under it (logos sit at the top of pages) */
+    #eraseBar { pointer-events: none; transition: opacity 0.15s; }
+    #eraseBar button { pointer-events: auto; }
+    #eraseBar.drawing { opacity: 0.3; }
+    #eraseBar .eb-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #bbb; }
+    #eraseBar button { border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08); color: #eee;
+      border-radius: 8px; padding: 7px 12px; font-size: 0.82rem; cursor: pointer; white-space: nowrap; }
+    #eraseBar button.primary { background: #ff4d6d; border-color: #ff4d6d; color: #fff; font-weight: 600; }
+    #eraseBar button:disabled { opacity: 0.4; cursor: default; }
+    #settingsAdminTools .settings-mode-btn { width: 100%; justify-content: center; }
+    .erase-rect .eh.nw { left: 0; top: 0; }      .erase-rect .eh.n { left: 50%; top: 0; }
+    .erase-rect .eh.ne { left: 100%; top: 0; }   .erase-rect .eh.e { left: 100%; top: 50%; }
+    .erase-rect .eh.se { left: 100%; top: 100%; } .erase-rect .eh.s { left: 50%; top: 100%; }
+    .erase-rect .eh.sw { left: 0; top: 100%; }   .erase-rect .eh.w { left: 0; top: 50%; }
 
   </style>
 </head>
@@ -1513,6 +1546,16 @@
       </label>
     </div>
   </div>
+  <!-- Admin only (shown from JS): erase an area from this page and every later chapter. See ERASE AREA. -->
+  <div id="settingsAdminTools" style="display:none">
+    <div class="settings-section-title">Admin tools</div>
+    <button class="settings-mode-btn" id="settingsEraseAreaBtn" type="button">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="3 3"/><path d="M9 15l6-6M15 15L9 9"/>
+      </svg>
+      Lasso delete
+    </button>
+  </div>
 </div>
 
 <!-- Bookmark panel (mini popup) -->
@@ -1542,6 +1585,13 @@
 
 <!-- Bookmark toast -->
 <div class="bm-toast" id="bmToast"></div>
+<!-- ERASE AREA (admin lasso): drawing layer over the pages + its own top bar -->
+<div id="eraseOverlay"></div>
+<div id="eraseBar">
+  <button type="button" id="eraseCancelBtn">Cancel</button>
+  <span class="eb-text" id="eraseBarText">Drag over the logo or text to erase. Drag the dots to resize.</span>
+  <button type="button" class="primary" id="eraseGoBtn" disabled title="Erase the selected areas on this page and in every later chapter">Erase from here on</button>
+</div>
 <div class="bm-pick-banner" id="bmPickBanner"><span id="bmPickText"></span><button type="button" id="bmPickCancel">Cancel</button></div>
 
 <div class="last-page-popup" id="lastPagePopup">This is the last page</div>
@@ -8473,6 +8523,230 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     `reader ${readerSettings.mode}${cbActive ? ' canvas' : ''} at ${dbgPage(netFocusIdx())}, ` +
     `gate ${netInFlight} in flight / ${netQueue.length} queued` +
     (cbActive ? `, canvas ${cbPages.filter(s => s.painted).length}/${cbPages.length} painted` : ''));
+
+  // ── ERASE AREA (admin lasso, 2026-12-05) ──
+  // Settings -> Admin tools -> Lasso delete opens a drawing layer over the pages (mouse or finger): drag to draw a
+  // rectangle, drag inside it to move it, drag its dots to resize, x removes it. "Erase from here on" (enabled with
+  // at least one rectangle) maps each rectangle onto the pages under it -- several pages when it crosses a seam in
+  // long strip, so a logo cut between two images is one reference -- and sends them in page pixels to
+  // POST /api/admin/area-remove (main.py ERASE AN AREA, area_remove.py): every match on this page and in every later
+  // chapter is filled. The bar shows the progress; at the end the pages are reloaded (refreshLoadedPages).
+  (function eraseAreaTool() {
+    const overlay   = document.getElementById('eraseOverlay');
+    const bar       = document.getElementById('eraseBar');
+    const goBtn     = document.getElementById('eraseGoBtn');
+    const cancelBtn = document.getElementById('eraseCancelBtn');
+    const barText   = document.getElementById('eraseBarText');
+    const toolsWrap = document.getElementById('settingsAdminTools');
+    const openBtn   = document.getElementById('settingsEraseAreaBtn');
+    const HINT = barText.textContent;
+    const MIN = 8;
+    let rects = [];          // { x, y, w, h, el } in viewport pixels
+    let drag = null;         // { id, mode: 'new' | 'move' | handle, r, sx, sy, o }
+    let running = false;
+    let pollTimer = null;
+
+    fetch(apiUrl('/api/auth/me')).then(r => r.json()).then(me => {
+      if (me && me.role === 'admin') toolsWrap.style.display = '';
+    }).catch(() => {});
+
+    function place(r) {
+      r.el.style.left = r.x + 'px'; r.el.style.top = r.y + 'px';
+      r.el.style.width = r.w + 'px'; r.el.style.height = r.h + 'px';
+    }
+    function updateGo() { goBtn.disabled = running || !rects.some(r => r.w >= MIN && r.h >= MIN); }
+    function addRect(x, y) {
+      const el = document.createElement('div');
+      el.className = 'erase-rect';
+      for (const h of ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']) {
+        const d = document.createElement('div');
+        d.className = 'eh ' + h; d.dataset.h = h;
+        el.appendChild(d);
+      }
+      const x_ = document.createElement('button');
+      x_.type = 'button'; x_.className = 'ex'; x_.textContent = '×'; x_.title = 'Remove this area';
+      el.appendChild(x_);
+      overlay.appendChild(el);
+      const r = { x, y, w: 0, h: 0, el };
+      x_.addEventListener('pointerdown', ev => ev.stopPropagation());
+      x_.addEventListener('click', ev => { ev.stopPropagation(); removeRect(r); });
+      rects.push(r);
+      place(r);
+      return r;
+    }
+    function removeRect(r) {
+      r.el.remove();
+      rects = rects.filter(q => q !== r);
+      updateGo();
+    }
+    function clearRects() { rects.forEach(r => r.el.remove()); rects = []; updateGo(); }
+
+    function openTool() {
+      closeSettingsPanel();
+      if (running) { bar.classList.add('open'); return; }
+      clearRects();
+      barText.textContent = HINT;
+      overlay.classList.add('open');
+      bar.classList.add('open');
+    }
+    function closeTool() {
+      overlay.classList.remove('open');
+      bar.classList.remove('open');
+      clearRects();
+      drag = null;
+    }
+    openBtn.addEventListener('click', openTool);
+    cancelBtn.addEventListener('click', closeTool);
+    document.addEventListener('keydown', ev => {
+      if (ev.key === 'Escape' && overlay.classList.contains('open')) { ev.stopPropagation(); closeTool(); }
+    }, true);
+    overlay.addEventListener('wheel', ev => ev.preventDefault(), { passive: false });
+
+    overlay.addEventListener('pointerdown', ev => {
+      if (drag || running) return;
+      ev.preventDefault();
+      const t = ev.target;
+      const rectEl = t.closest && t.closest('.erase-rect');
+      const r = rectEl ? rects.find(q => q.el === rectEl) : null;
+      if (r) drag = { mode: t.dataset.h || 'move', r, o: { x: r.x, y: r.y, w: r.w, h: r.h } };
+      else drag = { mode: 'new', r: addRect(ev.clientX, ev.clientY) };
+      drag.id = ev.pointerId; drag.sx = ev.clientX; drag.sy = ev.clientY;
+      bar.classList.add('drawing');
+      try { overlay.setPointerCapture(ev.pointerId); } catch (e) {}
+    });
+    overlay.addEventListener('pointermove', ev => {
+      if (!drag || ev.pointerId !== drag.id) return;
+      ev.preventDefault();
+      const W = window.innerWidth, H = window.innerHeight;
+      const cx = Math.max(0, Math.min(W, ev.clientX)), cy = Math.max(0, Math.min(H, ev.clientY));
+      const dx = cx - drag.sx, dy = cy - drag.sy, r = drag.r, o = drag.o;
+      if (drag.mode === 'new') {
+        r.x = Math.min(drag.sx, cx); r.y = Math.min(drag.sy, cy);
+        r.w = Math.abs(cx - drag.sx); r.h = Math.abs(cy - drag.sy);
+      } else if (drag.mode === 'move') {
+        r.x = Math.max(0, Math.min(W - o.w, o.x + dx));
+        r.y = Math.max(0, Math.min(H - o.h, o.y + dy));
+      } else {
+        let x0 = o.x, y0 = o.y, x1 = o.x + o.w, y1 = o.y + o.h;
+        if (drag.mode.includes('w')) x0 += dx;
+        if (drag.mode.includes('e')) x1 += dx;
+        if (drag.mode.includes('n')) y0 += dy;
+        if (drag.mode.includes('s')) y1 += dy;
+        r.x = Math.min(x0, x1); r.y = Math.min(y0, y1);
+        r.w = Math.abs(x1 - x0); r.h = Math.abs(y1 - y0);
+      }
+      place(r);
+      updateGo();
+    });
+    function endDrag(ev) {
+      if (!drag || ev.pointerId !== drag.id) return;
+      if (drag.mode === 'new' && (drag.r.w < MIN || drag.r.h < MIN)) removeRect(drag.r);
+      drag = null;
+      bar.classList.remove('drawing');
+      updateGo();
+    }
+    overlay.addEventListener('pointerup', endDrag);
+    overlay.addEventListener('pointercancel', endDrag);
+
+    // The pages on screen, each with the box its picture fills (viewport px) and its size in page pixels.
+    function pageSize(e, img) {
+      const d = (isVolume ? dims.volumes?.[e.chapterId] : dims.chapters?.[e.chapterId])?.pages?.[e.localIdx];
+      if (d && d.w && d.h) return { w: d.w, h: d.h };
+      return img && img.naturalWidth ? { w: img.naturalWidth, h: img.naturalHeight } : null;
+    }
+    function pageBoxes() {
+      const out = [];
+      const H = window.innerHeight;
+      if (readerSettings.mode === 'single-page') {
+        for (let i = Math.max(0, spCurrentIdx - 3); i <= Math.min(spManifest.length - 1, spCurrentIdx + 3); i++) {
+          // the page is shown by its canvas (current +-2 pages), else its <img>, else the cell itself
+          const cell = _spCellFor(i), img = _spImgFor(i);
+          const shown = [cell && cell.querySelector('canvas:not(.sp-view-canvas)'), img, cell]
+            .find(el => el && el.getBoundingClientRect().width > 2);
+          if (!shown) continue;
+          const b = shown.getBoundingClientRect();
+          const e = spManifest[i], nat = pageSize(e, img);
+          if (!nat || b.width < 2 || b.height < 2 || b.bottom < 0 || b.top > H || b.right < 0 || b.left > window.innerWidth) continue;
+          const s = Math.min(b.width / nat.w, b.height / nat.h);          // the picture is object-fit: contain
+          const cw = nat.w * s, ch = nat.h * s;
+          out.push({ idx: i, e, nat, left: b.left + (b.width - cw) / 2, top: b.top + (b.height - ch) / 2, width: cw, height: ch });
+        }
+      } else {
+        for (let k = 0; k < slotPool.length; k++) {
+          const e = manifest[windowLo + k];
+          if (!e) continue;
+          const b = slotPool[k].el.getBoundingClientRect();
+          const nat = pageSize(e, slotPool[k].img);
+          if (!nat || b.height < 2 || b.bottom < 0 || b.top > H) continue;
+          out.push({ idx: windowLo + k, e, nat, left: b.left, top: b.top, width: b.width, height: b.height });
+        }
+      }
+      return out.sort((a, b) => a.idx - b.idx);
+    }
+    function toParts(r, boxes) {
+      const parts = [];
+      for (const b of boxes) {
+        const x0 = Math.max(r.x, b.left), x1 = Math.min(r.x + r.w, b.left + b.width);
+        const y0 = Math.max(r.y, b.top),  y1 = Math.min(r.y + r.h, b.top + b.height);
+        if (x1 - x0 < 1 || y1 - y0 < 1) continue;
+        const sx = b.nat.w / b.width, sy = b.nat.h / b.height;
+        parts.push({ unit_id: b.e.chapterId, page_idx: b.e.localIdx,
+                     x: Math.round((x0 - b.left) * sx), y: Math.round((y0 - b.top) * sy),
+                     w: Math.round((x1 - x0) * sx), h: Math.round((y1 - y0) * sy) });
+      }
+      return parts;
+    }
+
+    goBtn.addEventListener('click', async () => {
+      if (running) return;
+      const boxes = pageBoxes();
+      const selections = rects.filter(r => r.w >= MIN && r.h >= MIN).map(r => toParts(r, boxes)).filter(p => p.length);
+      if (!selections.length) { barText.textContent = 'The areas are not on a page.'; return; }
+      const n = selections.length;
+      const ok = await kinshoConfirm(`Erase ${n === 1 ? 'this area' : 'these ' + n + ' areas'} wherever it appears, on this page and in every later chapter? The original pages are kept in a backup on the server.`, { ok: 'Erase', cancel: 'Back' });
+      if (!ok) return;
+      running = true;
+      updateGo();
+      barText.textContent = 'Starting…';
+      let j = {};
+      try {
+        const res = await fetch(apiUrl(`/api/admin/area-remove/${libraryId}/${mangaId}`), {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ selections }),
+        });
+        j = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(j.error || 'Could not start.');
+      } catch (e) {
+        running = false;
+        updateGo();
+        barText.textContent = e.message || 'Could not start.';
+        return;
+      }
+      clearRects();
+      overlay.classList.remove('open');           // reading works again while it runs; the bar keeps the progress
+      poll();
+    });
+
+    async function poll() {
+      clearTimeout(pollTimer);
+      let s = null;
+      try { s = await fetch(apiUrl('/api/admin/area-remove/status')).then(r => r.json()); } catch (e) {}
+      if (s && s.running) {
+        barText.textContent = `Erasing… ${s.pages_done} / ${s.pages_total} pages · ${s.pages_changed} changed` + (s.unit ? ` · ${s.unit}` : '');
+        pollTimer = setTimeout(poll, 1500);
+        return;
+      }
+      running = false;
+      updateGo();
+      if (!s) { pollTimer = setTimeout(poll, 3000); running = true; return; }
+      const msg = s.error ? `Stopped: ${s.error}`
+        : `Done: ${s.pages_changed} page${s.pages_changed === 1 ? '' : 's'} changed in ${s.units_changed} chapter${s.units_changed === 1 ? '' : 's'}` +
+          (s.skipped_units ? ` (${s.skipped_units} skipped: not image folders)` : '') + '.';
+      barText.textContent = msg;
+      try { await refreshLoadedPages(); } catch (e) {}
+      showToast(msg);
+      setTimeout(() => { if (!running && !overlay.classList.contains('open')) bar.classList.remove('open'); }, 6000);
+    }
+  })();
 
   // Every logged-in user while debugging (was admin-only until 2026-09-28).
   const debugLogBtn = document.getElementById('debugLogBtn');
