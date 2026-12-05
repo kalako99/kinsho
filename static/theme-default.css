@@ -215,3 +215,72 @@
 [data-theme="default"] .grid-section:nth-of-type(3) { animation: default-fade-up 0.6s var(--default-ease) both 0.15s; }
 [data-theme="default"] .section:nth-of-type(n+4),
 [data-theme="default"] .grid-section:nth-of-type(n+4) { animation: default-fade-up 0.6s var(--default-ease) both 0.2s; }
+
+/* ── POP-UPS THAT KEPT THEIR OLD FIXED DARK LOOK (user 2026-12-05) ───────────
+   The reader's scroller / chapter menu / toast / "pick a page" banner / "last page"
+   notice, the Lasso delete bar, Settings' export + CSS editor pop-ups and the
+   kinshoConfirm / kinshoAlert dialog had hard-coded near-black backgrounds
+   (rgba(18,18,18,…)) and white text: they ignored the colour theme. Same glass
+   as .popup above; small floating notes get the small radius. */
+[data-theme="default"] .scroller-panel,
+[data-theme="default"] .bb-chap-menu,
+[data-theme="default"] .ci-export-popup,
+[data-theme="default"] .css-editor-popup,
+[data-theme="default"] .kdlg {
+  border-radius: var(--default-radius-lg) !important;
+  background: var(--default-glass) !important;
+  backdrop-filter: blur(24px) saturate(140%);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  border: 1px solid color-mix(in srgb, var(--color-text) 12%, transparent) !important;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+  color: var(--color-text);
+}
+/* these float over the pages themselves: more solid, so they stay readable over a white page */
+[data-theme="default"] .kdlg,
+[data-theme="default"] .scroller-panel,
+[data-theme="default"] .bb-chap-menu { background: color-mix(in srgb, var(--color-secondary) 88%, transparent) !important; }
+[data-theme="default"] .bm-toast,
+[data-theme="default"] .bm-pick-banner,
+[data-theme="default"] .last-page-popup {
+  border-radius: var(--default-radius) !important;
+  background: color-mix(in srgb, var(--color-secondary) 85%, transparent) !important;
+  backdrop-filter: blur(24px) saturate(140%);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  color: var(--color-text) !important;
+  font-family: inherit !important;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+[data-theme="default"] .bm-toast,
+[data-theme="default"] .last-page-popup { border: 1px solid color-mix(in srgb, var(--color-text) 12%, transparent) !important; }
+[data-theme="default"] .bb-chap-btn {
+  color: var(--color-text) !important;
+  font-family: inherit !important;
+  border-radius: 999px !important;
+}
+/* Lasso delete: bar in glass, buttons as pills, primary colour instead of a fixed pink */
+[data-theme="default"] #eraseBar {
+  background: color-mix(in srgb, var(--color-secondary) 85%, transparent) !important;
+  backdrop-filter: blur(24px) saturate(140%);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  color: var(--color-text);
+  border-bottom: 1px solid color-mix(in srgb, var(--color-text) 12%, transparent);
+}
+[data-theme="default"] #eraseBar .eb-text { color: color-mix(in srgb, var(--color-text) 70%, transparent) !important; }
+[data-theme="default"] #eraseBar button {
+  border-radius: 999px !important;
+  color: var(--color-text) !important;
+  border-color: color-mix(in srgb, var(--color-text) 18%, transparent) !important;
+  background: color-mix(in srgb, var(--color-text) 8%, transparent) !important;
+}
+[data-theme="default"] #eraseBar button.primary {
+  background: var(--color-primary) !important;
+  border-color: var(--color-primary) !important;
+  color: #fff !important;
+}
+[data-theme="default"] .erase-rect {
+  border-color: var(--color-primary) !important;
+  background: color-mix(in srgb, var(--color-primary) 16%, transparent) !important;
+}
+[data-theme="default"] .erase-rect .eh::after { border-color: var(--color-primary) !important; }
+[data-theme="default"] .erase-rect .ex { background: var(--color-primary) !important; }
+[data-theme="default"] #eraseBar { font-family: inherit !important; }
