@@ -1310,6 +1310,8 @@
       padding: 10px 12px; padding-top: max(10px, env(safe-area-inset-top)); background: rgba(10,10,14,0.92);
       backdrop-filter: blur(6px); color: #eee; font-family: 'Segoe UI', sans-serif; font-size: 0.85rem; }
     #eraseBar.open { display: flex; }
+    /* at the bottom instead when a selection is under the top edge (single page: a page's top logo sits right there) */
+    #eraseBar.at-bottom { top: auto; bottom: 0; padding-top: 10px; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
     /* only the two buttons take presses: the rest of the bar lets a drag start under it (logos sit at the top of pages) */
     #eraseBar { pointer-events: none; transition: opacity 0.15s; }
     #eraseBar button { pointer-events: auto; }
@@ -8576,6 +8578,15 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     function place(r) {
       r.el.style.left = r.x + 'px'; r.el.style.top = r.y + 'px';
       r.el.style.width = r.w + 'px'; r.el.style.height = r.h + 'px';
+      placeBar();
+    }
+    // The bar moves to the other screen edge when a selection goes under it, so the area and its preview stay visible.
+    function placeBar() {
+      const H = bar.offsetHeight || 50, ob = overlay.getBoundingClientRect();
+      const bottom = ob.bottom > 0 ? ob.bottom : innerHeight;
+      const underTop = rects.some(r => r.y < ob.top + H), underBottom = rects.some(r => r.y + r.h > bottom - H);
+      if (bar.classList.contains('at-bottom')) { if (underBottom && !underTop) bar.classList.remove('at-bottom'); }
+      else if (underTop && !underBottom) bar.classList.add('at-bottom');
     }
     function updateGo() {
       const none = running || !rects.some(r => r.w >= MIN && r.h >= MIN);
@@ -8668,6 +8679,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       if (running) { bar.classList.add('open'); return; }
       clearRects();
       barText.textContent = HINT;
+      bar.classList.toggle('at-bottom', readerSettings.mode === 'single-page');   // single page: the page's top is under a top bar
       overlay.classList.add('open');
       bar.classList.add('open');
     }
