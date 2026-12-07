@@ -1289,6 +1289,7 @@
     #eraseOverlay { position: fixed; inset: 0; z-index: 900; display: none; touch-action: none; cursor: crosshair;
       background: rgba(0,0,0,0.12); }
     #eraseOverlay.open { display: block; }
+    body.erase-open #bottom-container, body.erase-open .page-slider-wrap { display: none !important; }
     /* the reader hides the mouse while the UI is hidden (body.cursor-hidden): never inside the lasso tool */
     body.cursor-hidden #eraseOverlay.open { cursor: crosshair !important; }
     body.cursor-hidden #eraseOverlay.open .erase-rect { cursor: move !important; }
@@ -1332,7 +1333,7 @@
     #eraseBar.drawing { opacity: 0.3; }
     #eraseBar .eb-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #bbb; }
     /* touch / narrow screens (the Android app): the hint gets its own line, the buttons are roomy and never touch each other or the edge */
-    @media (max-width: 1300px) { #eraseBar .eb-text { flex: 1 1 100%; order: -1; white-space: normal; } #eraseBar button { flex: none; } #eraseBar .eb-spacer { flex: 1; } }
+    @media all { #eraseBar .eb-text { flex: 1 1 100%; order: -1; white-space: normal; } #eraseBar button { flex: none; } #eraseBar .eb-spacer { flex: 1; } }
     #eraseBar button { border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08); color: #eee;
       border-radius: 8px; padding: 10px 18px; min-height: 42px; font-size: 0.88rem; cursor: pointer; white-space: nowrap; }
     #eraseBar .eb-switch { display: inline-flex; align-items: center; gap: 7px; }
@@ -8900,6 +8901,8 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       fragProgress.classList.remove('visible');
       document.getElementById('bottombar').classList.remove('visible');
       barVisible = false;
+      document.body.classList.add('erase-open');                // the page-progress bar goes too (only it stayed visible)
+      try { const u = new URL(location.href); if (u.searchParams.has('lasso')) { u.searchParams.delete('lasso'); history.replaceState(history.state, '', u.pathname + u.search + u.hash); } } catch (e) {}   // ?lasso=1 must not come back with Back
       if (running) { bar.classList.add('open'); return; }
       clearRects();
       barText.textContent = HINT;
@@ -8908,6 +8911,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       bar.classList.add('open');
     }
     function closeTool() {
+      document.body.classList.remove('erase-open');
       overlay.classList.remove('open');
       bar.classList.remove('open');
       clearRects();
