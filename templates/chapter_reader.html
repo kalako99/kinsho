@@ -4438,6 +4438,13 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     const targetIdx = startPage > 0 ? Math.min(startIdx + startPage, manifest.length - 1) : startIdx;
     startGlobalIdx = targetIdx;
     virtualY = manifest[targetIdx].globalY;
+    // ?frac= (the Android reader's Lasso link): how far down that page the top of the screen was (a tall page would land at its top otherwise)
+    const startFrac = parseFloat(new URLSearchParams(window.location.search).get('frac') || '0');
+    if (startFrac > 0 && startFrac < 1) {
+      const nextY = manifest[targetIdx + 1] ? manifest[targetIdx + 1].globalY : null;
+      const hh = nextY !== null ? nextY - manifest[targetIdx].globalY : (manifest[targetIdx].height || manifest[targetIdx].h || 0);
+      if (hh > 0) virtualY = manifest[targetIdx].globalY + startFrac * hh;
+    }
   }
 
   if (manifest.length > 0) {
