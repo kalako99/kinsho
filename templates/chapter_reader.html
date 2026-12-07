@@ -1306,6 +1306,11 @@
     @keyframes erase-pulse { 50% { opacity: .55; } }
     .erase-rect { position: absolute; border: 2px solid #ff4d6d; background: rgba(255,77,109,0.16); box-sizing: border-box;
       touch-action: none; cursor: move; }
+    /* the outline is its own layer ABOVE the preview pictures (they covered parts of it) and has a light + dark edge so it shows on any page */
+    .erase-rect::after { content: ''; position: absolute; inset: -2px; border: 2px solid; border-color: inherit; box-sizing: border-box; pointer-events: none; z-index: 5;
+      box-shadow: 0 0 0 1px rgba(255,255,255,0.9), inset 0 0 0 1px rgba(0,0,0,0.55); }
+    .erase-rect .ep { z-index: 1; }
+    .erase-rect .eh, .erase-rect .ex { z-index: 6; }
     .erase-rect .eh { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; touch-action: none; }
     .erase-rect .eh::after { content: ''; position: absolute; left: 6px; top: 6px; width: 10px; height: 10px;
       background: #fff; border: 2px solid #ff4d6d; border-radius: 50%; box-sizing: border-box; }
@@ -1315,19 +1320,21 @@
     .erase-rect .eh.e, .erase-rect .eh.w { cursor: ew-resize; }
     .erase-rect .ex { position: absolute; right: -12px; top: -30px; width: 26px; height: 26px; border-radius: 50%;
       border: none; background: #ff4d6d; color: #fff; font-size: 15px; line-height: 26px; padding: 0; cursor: pointer; }
-    #eraseBar { position: fixed; left: 0; right: 0; top: 0; z-index: 950; display: none; align-items: center; gap: 8px;
-      padding: 10px 12px; padding-top: max(10px, env(safe-area-inset-top)); background: rgba(10,10,14,0.92);
+    #eraseBar { position: fixed; left: 0; right: 0; top: 0; z-index: 950; display: none; align-items: center; flex-wrap: wrap; gap: 10px 16px;
+      padding: 14px 20px; padding-top: max(14px, env(safe-area-inset-top)); background: rgba(10,10,14,0.92);
       backdrop-filter: blur(6px); color: #eee; font-family: 'Segoe UI', sans-serif; font-size: 0.85rem; }
     #eraseBar.open { display: flex; }
     /* at the bottom instead when a selection is under the top edge (single page: a page's top logo sits right there) */
-    #eraseBar.at-bottom { top: auto; bottom: 0; padding-top: 10px; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+    #eraseBar.at-bottom { top: auto; bottom: 0; padding-top: 14px; padding-bottom: max(14px, env(safe-area-inset-bottom)); }
     /* only the two buttons take presses: the rest of the bar lets a drag start under it (logos sit at the top of pages) */
     #eraseBar { pointer-events: none; transition: opacity 0.15s; }
     #eraseBar button { pointer-events: auto; }
     #eraseBar.drawing { opacity: 0.3; }
     #eraseBar .eb-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #bbb; }
+    /* touch / narrow screens (the Android app): the hint gets its own line, the buttons are roomy and never touch each other or the edge */
+    @media (max-width: 1300px) { #eraseBar .eb-text { flex: 1 1 100%; order: -1; white-space: normal; } #eraseBar button { flex: none; } #eraseBar .eb-spacer { flex: 1; } }
     #eraseBar button { border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08); color: #eee;
-      border-radius: 8px; padding: 7px 12px; font-size: 0.82rem; cursor: pointer; white-space: nowrap; }
+      border-radius: 8px; padding: 10px 18px; min-height: 42px; font-size: 0.88rem; cursor: pointer; white-space: nowrap; }
     #eraseBar .eb-switch { display: inline-flex; align-items: center; gap: 7px; }
     #eraseBar .eb-switch .sw { position: relative; width: 28px; height: 16px; border-radius: 8px; background: rgba(255,255,255,0.25); transition: background 0.15s; flex: none; }
     #eraseBar .eb-switch .sw::after { content: ''; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; transition: transform 0.15s; }
@@ -8772,7 +8779,18 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     fetch(apiUrl('/api/auth/me')).then(r => r.json()).then(me => {
       if (me && me.role === 'admin') toolsWrap.style.display = '';
       // The Android app's native reader hands over with ?lasso=1 (its settings -> Lasso delete): open the tool at once.
-      if (me && me.role === 'admin' && new URLSearchParams(location.search).get('lasso') === '1') setTimeout(() => openBtn.click(), 1500);
+      if (me && me.role === 'admin' && new URLSearchParams(location.search).get('lasso') === '1') (function waitReady() {          // after the reader has scrolled to ?page= (slow loads used to open the tool while still at the top)
+        const want = parseInt(new URLSearchParams(location.search).get('page') || '0', 10);
+        const rd = document.getElementById('reader');
+        let last = -1, still = 0, n = 0;
+        const iv = setInterval(() => {
+          n++;
+          const y = rd ? Math.round(rd.scrollTop) : 0;
+          still = (y === last && (want <= 0 || y > 0)) ? still + 1 : 0;
+          last = y;
+          if (still >= 3 || n > 60) { clearInterval(iv); openBtn.click(); }
+        }, 400);
+      })();
     }).catch(() => {});
 
     function place(r) {
