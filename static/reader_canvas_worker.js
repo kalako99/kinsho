@@ -65,7 +65,13 @@ function paint(msg) {
   d.promise.then(async bitmap => {
     // The canvas can be reassigned to a different page while the decode is in flight.
     if (!stillWanted(msg)) { release(bitmap); return; }
-    const whole = msg.sy0 === 0 && msg.rows === bitmap.height && msg.iw === bitmap.width;
+    // msg.iw / sy0 / rows are in the page's stored size (dims.json). A PDF page is served at a screen-sized width
+    // (e.g. 2800 px for a 700 px stored width), so the cut is scaled to the real bitmap, never taken in stored pixels
+    // (that cropped the top-left quarter of the page and showed it 4x too big in single-page mode).
+    const k = msg.iw > 0 ? bitmap.width / msg.iw : 1;
+    const sy = Math.round(msg.sy0 * k);
+    const sh = Math.max(1, Math.min(bitmap.height - sy, Math.round(msg.rows * k)));
+    const whole = sy === 0 && sh === bitmap.height;
     if (whole && d.users === 1) {
       // The only job for this decode: send the bitmap itself. It now
       // belongs to the page, so it must not be closed here.
@@ -77,7 +83,7 @@ function paint(msg) {
     }
     let piece;
     try {
-      piece = await createImageBitmap(bitmap, 0, msg.sy0, msg.iw, msg.rows);
+      piece = await createImageBitmap(bitmap, 0, sy, bitmap.width, sh);
     } finally {
       release(bitmap);
     }
