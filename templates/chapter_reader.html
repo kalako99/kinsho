@@ -853,6 +853,15 @@
     .sp-cell.sp-blank-white { background: #fff; }
     .sp-cell.sp-cb-ready .sp-canvas { display: block; }
     .sp-cell.sp-cb-ready img { display: none; }
+    /* A switch whose change is still loading: see settingsBusy. */
+    .settings-row.busy .settings-toggle { pointer-events: none; }
+    .settings-row.busy .settings-row-label::after {
+      content: ''; display: inline-block; width: 12px; height: 12px; margin-left: 10px; vertical-align: -2px;
+      border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%;
+      animation: settings-spin 0.7s linear infinite;
+    }
+    @keyframes settings-spin { to { transform: rotate(360deg); } }
+
     /* Dark pages (PDF and EPUB volumes): see DARK PAGES. */
     body.dark-pages .page-slot img:not(.dp-skip),
     body.dark-pages .canvas-page canvas,
@@ -1552,6 +1561,14 @@
       <span class="settings-row-label">Two pages (book)</span>
       <label class="settings-toggle">
         <input type="checkbox" id="settingsTwoPageToggle">
+        <span class="settings-toggle-slider"></span>
+      </label>
+    </div>
+    <!-- One switch for one-page and two-page turning -->
+    <div class="settings-row" style="margin-top:12px">
+      <span class="settings-row-label">Page curl</span>
+      <label class="settings-toggle">
+        <input type="checkbox" id="settingsPageCurlToggle">
         <span class="settings-toggle-slider"></span>
       </label>
     </div>
@@ -2489,7 +2506,9 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     return `invert(1) hue-rotate(180deg) brightness(${b.toFixed(4)}) contrast(${c.toFixed(4)})`;
   }
 
+  let _dpBatch = false;  // sampling many pages at once: one redraw at the end
   function dpApply() {
+    if (_dpBatch) return;
     document.body.classList.toggle('dark-pages', darkPages && isDocSource);
     const f = dpFilter();
     if (document.body.style.getPropertyValue('--dp-filter') !== f) document.body.style.setProperty('--dp-filter', f);
@@ -5118,6 +5137,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     settingsDirLTR.classList.toggle('active', readerSettings.direction === 'ltr');
     settingsDirRTL.classList.toggle('active', readerSettings.direction === 'rtl');
     document.getElementById('settingsTwoPageToggle').checked = !!readerSettings.twoPage;
+    document.getElementById('settingsPageCurlToggle').checked = spCurlOn();
     syncPairingUI();
     // Preload slider: shown for every source type. Was gated to compressed
     // sources only (isCompressed) from when this setting was introduced --
@@ -5198,20 +5218,74 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
   // Two-page (book) mode, single-page mode only. The screen is free to
   // rotate for a few seconds after switching it, since it's meant for the
   // tablet held sideways (see SCREEN ROTATION LOCK).
+  // A switch that takes seconds to apply has to move the moment it's tapped
+  // (user: it sat unchanged, so he kept tapping). The work waits until the
+  // moved switch and the spinner are on screen; the spinner stays until the
+  // pages on screen are ready.
+  function settingsBusy(input, work) {
+    const row = input.closest('.settings-row');
+    row.classList.add('busy');
+    input.disabled = true;
+    requestAnimationFrame(() => setTimeout(async () => {
+      try {
+        work();
+        await settingsPagesReady();
+      } finally {
+        row.classList.remove('busy');
+        input.disabled = false;
+      }
+    }, 180));
+  }
+  // Resolves once the pages on screen have loaded and been drawn (10 s at most).
+  function settingsPagesReady() {
+    const ready = () => {
+      if (readerSettings.mode !== 'single-page') return true;
+      const si = spAssignedSlot[spPosOf(spCurrentIdx)];
+      const el = si == null || si === -1 ? null : spSlotPool[si]?.el;
+      if (!el) return false;
+      if ([...el.querySelectorAll('img')].some(img => !img.complete || !img.naturalWidth)) return false;
+      return !spIsBook() || !!el._spViewCanvas;
+    };
+    const t0 = performance.now();
+    return new Promise(done => {
+      const check = () => {
+        if (ready() || performance.now() - t0 > 10000) requestAnimationFrame(() => requestAnimationFrame(done));
+        else setTimeout(check, 120);
+      };
+      requestAnimationFrame(check);
+    });
+  }
+
   document.getElementById('settingsTwoPageToggle').addEventListener('change', (e) => {
-    readerSettings.twoPage = e.target.checked;
-    spSelectCell(null);
-    if (readerSettings.mode === 'single-page') spRelayout(spCurrentIdx);
-    if (spIsBook()) spSelectDefault();
-    syncPairingUI();
-    screenRotationUnlockFor(ROTATION_UNLOCK_MS);
+    const on = e.target.checked;
+    settingsBusy(e.target, () => {
+      readerSettings.twoPage = on;
+      spSelectCell(null);
+      if (readerSettings.mode === 'single-page') spRelayout(spCurrentIdx);
+      if (spIsBook()) spSelectDefault();
+      syncPairingUI();
+      screenRotationUnlockFor(ROTATION_UNLOCK_MS);
+      saveReaderSettings();
+    });
+  });
+
+  document.getElementById('settingsPageCurlToggle').addEventListener('change', (e) => {
+    readerSettings.pageCurl = e.target.checked;
+    spCurlPrepare();  // decodes the pages a curl needs, or frees them
     saveReaderSettings();
   });
 
   document.getElementById('settingsDarkPagesToggle').addEventListener('change', (e) => {
     darkPages = e.target.checked;
-    dpApply();
-    for (const img of document.querySelectorAll('#reader img, #singlePageView img')) dpOnImage(img);
+    settingsBusy(e.target, () => {
+      // One redraw after all pages are sampled, not one per page (each
+      // redraw of a two-page view filters whole pictures again).
+      _dpBatch = true;
+      try {
+        for (const img of document.querySelectorAll('#reader img, #singlePageView img')) dpOnImage(img);
+      } finally { _dpBatch = false; }
+      dpApply();
+    });
     fetch(apiUrl('/api/settings/dark-pages'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -5395,6 +5469,9 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
   let spViews = [];
   let spViewOfIdx = new Int32Array(0);  // page index -> view number
 
+  // "Page curl" (on unless switched off), for one page and two pages alike.
+  function spCurlOn() { return readerSettings.pageCurl !== false; }
+  function spUsesCurl() { return readerSettings.mode === 'single-page' && spCurlOn(); }
   function spIsBook() {
     return readerSettings.mode === 'single-page' && !!readerSettings.twoPage;
   }
@@ -6324,7 +6401,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     _spSuppressClick = false;
     if (readerSettings.mode !== 'single-page' || e.pointerType === 'mouse' || !e.isPrimary) return;
     if (spZoomed()) return;  // one finger pans the zoomed page instead (see PINCH ZOOM)
-    if (spIsBook()) {  // two-page mode turns the page over (see TWO-PAGE FLIP)
+    if (spUsesCurl()) {  // the page turns over under the finger (see TWO-PAGE FLIP, ONE-PAGE CURL)
       if (!spPicking()) _spFlipDrag = { id: e.pointerId, x0: e.clientX, lastX: e.clientX, lastT: e.timeStamp, v: 0, f: null };
       return;
     }
@@ -6479,15 +6556,16 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     clearTimeout(_spCurlRetry);
     _spCurlRetry = null;
     const keep = new Set();
-    if (spIsBook()) {
+    const book = spIsBook();
+    if (book || spUsesCurl()) {
       const curP = spPosOf(spCurrentIdx);
       const dpr = window.devicePixelRatio || 1;
       let missing = false;
       for (const p of [curP - 1, curP, curP + 1]) {
         if (p < 0 || p >= spPosCount()) continue;
-        const v = _spViewParts(p);
+        const v = book ? _spViewParts(p) : _spPagePart(p);
         if (!v) { missing = true; continue; }
-        for (const part of [v.left, v.right]) {
+        for (const part of book ? [v.left, v.right] : [v]) {
           const key = _spCurlKey(part);
           if (!key) continue;
           keep.add(key);
@@ -6634,7 +6712,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
   // practically invisible for two frames and removed.
   let _spCurlWarmed = false, _spCurlWarmTimer = null;
   function _spCurlWarmTurn() {
-    if (_spCurlWarmed || _spFlip || !spIsBook()) return;
+    if (_spCurlWarmed || _spFlip || !spUsesCurl()) return;
     const u = spViewOfIdx[spCurrentIdx] + 1;
     const idx = _spViewFirstIdx(u < spViews.length ? u : u - 2);
     if (idx == null) return;
@@ -6675,9 +6753,74 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     return Math.max(0.01, W * SP_CURL_R * Math.min(1, 4 * t, 4 * (1 - t)));
   }
 
+  // ── ONE-PAGE CURL (2026-12-10) ──
+  // The same curl with one page on screen: it is hinged at its own left edge
+  // (right edge when reading right to left) and rolls away off it, uncovering
+  // the next page. Going back is that turn played backwards: the page before
+  // rolls back in over the one on screen. The back of the sheet is blank paper.
+  // Nothing is drawn beyond the hinge.
+
+  // The page at strip position p as it sits on screen, or null.
+  function _spPagePart(p) {
+    const si = spAssignedSlot[p];
+    const slot = si == null || si === -1 ? null : spSlotPool[si];
+    const cell = slot && slot.el.querySelector(':scope > .sp-cell');
+    if (!cell || cell._spIdx == null) return null;
+    const img = cell.querySelector('img');
+    const shown = cell.classList.contains('sp-cb-ready') ? cell.querySelector('.sp-canvas') : img;
+    const sr = slot.el.getBoundingClientRect(), vr = singlePageView.getBoundingClientRect();
+    const r = (shown || cell).getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return null;
+    return { x: r.left - sr.left, y: r.top - vr.top, w: r.width, h: r.height,
+             url: spManifest[cell._spIdx].url || '', img };
+  }
+
+  function _spOnePageCurlStart(idx) {
+    const curP = spPosOf(spCurrentIdx), tgtP = spPosOf(idx);
+    const cur = _spPagePart(curP), tgt = _spPagePart(tgtP);
+    if (!cur || !tgt || curP === tgtP) return null;
+    // Which way the strip would slide, turned into reading order.
+    const rtl = isRTL();
+    const back = rtl ? tgtP > curP : tgtP < curP;
+    const front = back ? tgt : cur, under = back ? cur : tgt;
+    const frontSrc = _spCurlSource(front), underSrc = _spCurlSource(under);
+    if (!frontSrc || !underSrc) { spCurlPrepare(); return null; }
+    const s = rtl ? -1 : 1;
+    const spine = rtl ? Math.max(front.x + front.w, under.x + under.w) : Math.min(front.x, under.x);
+    const W = Math.max(1, rtl ? spine - front.x : front.x + front.w - spine);
+    const clipW = Math.max(W, rtl ? spine - under.x : under.x + under.w - spine);
+    const paper = document.body.classList.contains('dark-pages') ? '#2a2a2a' : '#e9e6df';
+    const sheetBack = { x: rtl ? spine : spine - W, y: front.y, w: W, h: front.h };
+    const parts = { stay: sheetBack, front, back: sheetBack, under };
+    const src = { stay: { colour: '#000' }, front: frontSrc, back: { colour: paper }, under: underSrc };
+    const f = _spCurlOverlay({ parts, src, spine, s, W, toLeft: !rtl !== back, idx, rev: back, one: true, clipW });
+    _spFlipSet(f, back ? 1 : 0);
+    return f;
+  }
+
+  // The canvas a curl is drawn on, and the turn's record.
+  function _spCurlOverlay(turn) {
+    const vw = singlePageView.clientWidth, vh = singlePageView.clientHeight;
+    const dpr = window.devicePixelRatio || 1;
+    const el = document.createElement('div');
+    el.className = 'sp-flip';
+    el.style.background = '#000';
+    const canvas = document.createElement('canvas');
+    canvas.className = 'sp-curl';
+    canvas.width = Math.round(vw * dpr);
+    canvas.height = Math.round(vh * dpr);
+    el.appendChild(canvas);
+    singlePageView.appendChild(el);
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingQuality = 'high';
+    return { kind: 'curl', el, ctx, vw, vh, t: 0, edge: turn.W, anim: null, ...turn };
+  }
+
   // Builds the curl from the view on screen to page idx's view, flat. null
   // when a view isn't in the slot window or a page isn't decoded yet.
   function _spCurlStart(idx) {
+    if (!spIsBook()) return _spOnePageCurlStart(idx);
     const curP = spPosOf(spCurrentIdx), tgtP = spPosOf(idx);
     const cur = _spViewParts(curP), tgt = _spViewParts(tgtP);
     if (!cur || !tgt || curP === tgtP) return null;
@@ -6698,22 +6841,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     const W = Math.max(1, toLeft
       ? Math.max(front.x + front.w - spine, spine - back.x)
       : Math.max(spine - front.x, back.x + back.w - spine));
-    const vw = singlePageView.clientWidth, vh = singlePageView.clientHeight;
-    const dpr = window.devicePixelRatio || 1;
-    const el = document.createElement('div');
-    el.className = 'sp-flip';
-    el.style.background = '#000';
-    const canvas = document.createElement('canvas');
-    canvas.className = 'sp-curl';
-    canvas.width = Math.round(vw * dpr);
-    canvas.height = Math.round(vh * dpr);
-    el.appendChild(canvas);
-    singlePageView.appendChild(el);
-    const ctx = canvas.getContext('2d', { alpha: false });
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.imageSmoothingQuality = 'high';
-    const f = { kind: 'curl', el, ctx, parts, src, spine, s: toLeft ? 1 : -1, W, vw, vh,
-                toLeft, idx, t: 0, edge: W, anim: null };
+    const f = _spCurlOverlay({ parts, src, spine, s: toLeft ? 1 : -1, W, toLeft, idx });
     _spFlipSet(f, 0);
     return f;
   }
@@ -6757,8 +6885,14 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     const sx = (X) => S + s * X;
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, f.vw, f.vh);
+    ctx.save();
+    if (f.one) {  // one page: the sheet vanishes past its hinge
+      ctx.beginPath();
+      ctx.rect(Math.min(S, S + s * f.clipW), 0, f.clipW, f.vh);
+      ctx.clip();
+    }
     // Underneath: the page that stays, and the one being uncovered.
-    for (const k of ['stay', 'under']) {
+    for (const k of f.one ? ['under'] : ['stay', 'under']) {
       const p = parts[k];
       _spCurlCols(f, p, src[k], p.x, p.x + p.w, p.x, p.x + p.w, 0, 0);
     }
@@ -6812,6 +6946,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       const shift = 2 * d + 2 * q;
       _spCurlCols(f, parts.back, src.back, S - s * W, S - s * (d + 2 * q), sx(shift - W), sx(d), 2 * R, 0);
     }
+    ctx.restore();
   }
 
   // Builds the stiff turn (the fallback when a page isn't decoded yet).
@@ -6863,8 +6998,9 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
 
   // The turn from the view on screen to page idx's view: the curl, or the
   // stiff turn while a page isn't decoded yet.
+  // One page has no stiff turn: null there means the plain slide.
   function _spFlipStart(idx) {
-    return _spCurlStart(idx) || _spLeafStart(idx);
+    return _spCurlStart(idx) || (spIsBook() ? _spLeafStart(idx) : null);
   }
 
   // Progress t: 0 = flat where it was, 1 = turned.
@@ -6943,7 +7079,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     const f = _spFlipStart(idx);
     if (!f) { spGotoIdx(idx); return; }
     _spFlip = f;
-    _spFlipAnimate(f, 1, f.kind === 'curl' ? SP_CURL_MS : SP_FLIP_MS, () => _spFlipFinish(f, true));
+    _spFlipAnimate(f, f.rev ? 0 : 1, f.kind === 'curl' ? SP_CURL_MS : SP_FLIP_MS, () => _spFlipFinish(f, true));
   }
 
   // Where the curl's free edge is at progress t (distance from the spine,
@@ -6958,6 +7094,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
   // finger (the first few dozen px form the curl), for the curl and the
   // stiff leaf alike.
   function _spFlipProgressFor(f, moved) {
+    if (f.rev) return Math.max(0, Math.min(1, 1 - moved / f.W));  // the page coming back: its fold follows the finger
     if (f.kind === 'curl') {
       const target = f.W - moved;
       let lo = 0, hi = 1;
@@ -6982,12 +7119,18 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       if (tgtP < 0 || tgtP >= spPosCount()) { d.none = true; return; }
       if (_spFlip) _spFlipFinish(_spFlip, true);
       d.f = _spFlipStart(spIdxAt(tgtP));
-      if (!d.f) { d.none = true; return; }
+      if (!d.f) {
+        if (spIsBook()) { d.none = true; return; }
+        // One page not decoded yet: this drag slides instead.
+        _spFlipDrag = null;
+        _spSwipe = { id: d.id, x0: d.x0, left0: spStrip.scrollLeft, lastX: d.lastX, lastT: d.lastT, v: 0, moved: false };
+        return;
+      }
       _spFlip = d.f;
       d.x0 = e.clientX;
       try { spStrip.setPointerCapture(e.pointerId); } catch (err) {}
     }
-    d.moved = d.f.toLeft ? -(e.clientX - d.x0) : (e.clientX - d.x0);
+    d.moved = Math.max(d.f.rev === undefined ? -Infinity : 0, d.f.toLeft ? -(e.clientX - d.x0) : (e.clientX - d.x0));
     _spFlipSet(d.f, _spFlipProgressFor(d.f, d.moved));
     const dt = e.timeStamp - d.lastT;
     if (dt > 0) d.v = 0.6 * ((e.clientX - d.lastX) / dt) + 0.4 * d.v;
@@ -7011,15 +7154,17 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     const fresh = e.timeStamp - d.lastT < 100;
     const towards = f.toLeft ? -d.v : d.v;  // px/ms, turning direction positive
     const flick = fresh && towards >= SP_SWIPE_MIN_VELOCITY;
-    const turned = f.t > 0.5 || flick;
-    const left = turned ? 1 - f.t : f.t;
+    // One page: the same short drag as the slide turns it.
+    const turned = flick || (f.one ? d.moved > viewW * SP_SWIPE_MIN_FRACTION : f.t > 0.5);
+    const endT = turned !== !!f.rev ? 1 : 0;
+    const left = Math.abs(endT - f.t);
     if (f.kind === 'curl') {
       // Carries on at the finger's speed, easing to rest.
       // The finger's speed as progress per ms, where the page is now.
       const v0 = fresh ? (_spFlipProgressFor(f, d.moved + towards * 16) - f.t) / 16 : 0;
-      _spFlipAnimate(f, turned ? 1 : 0, Math.max(120, SP_CURL_MS * left), () => _spFlipFinish(f, turned), v0);
+      _spFlipAnimate(f, endT, Math.max(120, SP_CURL_MS * left), () => _spFlipFinish(f, turned), v0);
     } else {
-      _spFlipAnimate(f, turned ? 1 : 0, Math.max(120, SP_FLIP_MS * left), () => _spFlipFinish(f, turned));
+      _spFlipAnimate(f, endT, Math.max(120, SP_FLIP_MS * left), () => _spFlipFinish(f, turned));
     }
   }
 
@@ -7027,7 +7172,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
   function _spFlipDragCancel() {
     const d = _spFlipDrag;
     _spFlipDrag = null;
-    if (d && d.f) _spFlipAnimate(d.f, 0, 120, () => _spFlipFinish(d.f, false));
+    if (d && d.f) _spFlipAnimate(d.f, d.f.rev ? 1 : 0, 120, () => _spFlipFinish(d.f, false));
   }
 
   // startVelocity: the strip's speed at the end of a finger swipe, see _spAnimateScrollTo.
@@ -7120,12 +7265,12 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     if (_spFlip && !_spFlipDrag) _spFlipFinish(_spFlip, true);
     const u = spViewOfIdx[spCurrentIdx] + 1;
     if (u >= spViews.length) { showLastPagePopup(); return; }
-    spIsBook() ? spFlipTurn(_spViewFirstIdx(u)) : spGotoIdx(_spViewFirstIdx(u));
+    spUsesCurl() ? spFlipTurn(_spViewFirstIdx(u)) : spGotoIdx(_spViewFirstIdx(u));
   }
   function spBackward() {
     if (_spFlip && !_spFlipDrag) _spFlipFinish(_spFlip, true);
     const u = spViewOfIdx[spCurrentIdx] - 1;
-    if (u >= 0) spIsBook() ? spFlipTurn(_spViewFirstIdx(u)) : spGotoIdx(_spViewFirstIdx(u));
+    if (u >= 0) spUsesCurl() ? spFlipTurn(_spViewFirstIdx(u)) : spGotoIdx(_spViewFirstIdx(u));
   }
   function spNext() { readerSettings.direction === 'ltr' ? spForward()  : spBackward(); }
   function spPrev() { readerSettings.direction === 'ltr' ? spBackward() : spForward();  }
