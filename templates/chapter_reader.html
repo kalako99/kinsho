@@ -879,6 +879,18 @@
     .sp-slot.sp-zoomed .sp-view-canvas { display: none; }
     /* Pages more than one away are loaded but not drawn: see spMarkFarSlots. */
     .sp-slot.sp-far img { visibility: hidden; }
+    /* A page still on its way (the server takes seconds to draw a PDF page):
+       a spinner instead of the browser's broken-picture icon. */
+    .sp-cell.sp-loading img { opacity: 0; }
+    .sp-slot:not(.sp-far) .sp-cell.sp-loading:not(.sp-cb-ready)::before {
+      content: ''; position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; margin: -22px 0 0 -22px;
+      box-sizing: border-box; border: 4px solid rgba(255,255,255,0.18); border-top-color: var(--color-primary, #e94560);
+      border-radius: 50%; animation: settings-spin 0.8s linear infinite;
+    }
+    .sp-slot:not(.sp-far) .sp-cell.sp-loading.sp-failed::before {
+      content: "Couldn't load this page"; width: 100%; height: auto; left: 0; margin: 0; border: 0;
+      border-radius: 0; animation: none; text-align: center; color: #888; font-size: 0.9rem;
+    }
 
     /* ── BOOKMARK PANEL ── */
     .bookmark-panel {
@@ -5678,6 +5690,8 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
         const img = document.createElement('img');
         img.alt = 'Page';
         img.draggable = false; // see .page-slot img's -webkit-user-drag comment
+        cell.classList.add('sp-loading');
+        img.addEventListener('load', () => cell.classList.remove('sp-loading', 'sp-failed'));
         cell.appendChild(img);
         cell._spIdx = c.idx;
         imgs.set(c.idx, { cell, img });
@@ -6089,6 +6103,8 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       if (retriesLeft > 0) {
         imgEl.dataset.spUrl = ''; // allow a retry to re-paint, not skip as "already done"
         setTimeout(() => _spApplyUrlToSlot(entry, retriesLeft - 1), 500);
+      } else {
+        imgEl.parentElement?.classList.add('sp-failed');
       }
     };
     imgEl.src = entry.url;
