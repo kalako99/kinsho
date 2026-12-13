@@ -1771,6 +1771,91 @@ def run_integrity_check_for_item(library_id: int, manga_id: str, manga_name: str
         bucket[item["item_id"]]["integrity_checked_at"] = datetime.now().isoformat()
         save_manga_dims(library_id, manga_name, dims)
 
+# ── MISSING CHAPTERS / VOLUMES (2026-12-13) ──
+# After every scan, each manga's whole-numbered chapters (or volumes) are checked for holes between the lowest and the highest
+# number it has: 80, 81, 82, 83, 85 -> chapter 84 is missing. Half chapters (84.5) are ignored (not counted, never reported).
+# Kept in gap_issues.json = {library_id: {manga_id: {"mt": dims.json mtime, "name", "chapters": [...], "volumes": [...]}}};
+# a manga is only looked at again when its dims.json changed, every scan rebuilds the library's entries, so adding the file
+# and rescanning clears the entry by itself.
+_gap_lock = threading.RLock()
+_VOLUME_NUM_RE = re.compile(r'^\s*(?:(?:volume|vol|v)(?![a-z])[\s._#-]*)?(\d+)(?:\.\d+)?', re.I)
+_CHAPTER_BARE_RE = re.compile(r'^\s*(\d+(?:\.\d+)?)\s*$')
+
+def _whole_numbers(names, volumes: bool) -> list:
+    out = set()
+    for n in names:
+        if volumes:
+            m = _VOLUME_NUM_RE.match(n or "")
+            if not m or re.match(r'^\s*\d+\.\d+', n or "") and not re.search(r'(?:volume|vol|v)', n or "", re.I):
+                continue
+            tail = (n or "")[m.end(1):m.end(1) + 1] == "." and re.match(r'\.\d', (n or "")[m.end(1):])
+            if tail:
+                continue                                  # Vol. 3.5 = a half volume: ignored
+            out.add(int(m.group(1)))
+        else:
+            m = CHAPTER_WORD_RE.match(n or "") or _CHAPTER_BARE_RE.match(n or "")
+            if m and float(m.group(1)).is_integer() and "." not in m.group(1):
+                out.add(int(float(m.group(1))))
+    return sorted(out)
+
+def missing_numbers(names, volumes: bool) -> list:
+    nums = _whole_numbers(names, volumes)
+    if len(nums) < 2:
+        return []
+    have = set(nums)
+    return [n for n in range(nums[0], nums[-1] + 1) if n not in have][:500]
+
+def _gap_file() -> Optional[str]:
+    p = get_data_path()
+    return os.path.join(p, "gap_issues.json") if p else None
+
+def load_gap_issues() -> dict:
+    f = _gap_file()
+    try:
+        with open(f, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+def update_gap_issues(library_id: int, mangas: list) -> None:
+    """Rebuilds this library's missing chapter / volume entries after a scan (see the block comment above)."""
+    f = _gap_file()
+    if not f:
+        return
+    with _gap_lock:
+        data = load_gap_issues(); old = data.get(str(library_id), {}); new = {}
+        for m in mangas:
+            try:
+                path = get_manga_dims_file(library_id, m["name"])
+                mt = os.path.getmtime(path) if path and os.path.exists(path) else 0
+                prev = old.get(m["id"])
+                if prev and prev.get("mt") == mt and prev.get("name") == m["name"]:
+                    ent = prev
+                else:
+                    dims = load_manga_dims(library_id, m["name"])
+                    ent = {"mt": mt, "name": m["name"],
+                           "chapters": missing_numbers([c.get("name", "") for c in (dims.get("chapters") or {}).values()], False),
+                           "volumes": missing_numbers([v.get("name", "") for v in (dims.get("volumes") or {}).values()], True)}
+                if ent["chapters"] or ent["volumes"]:
+                    new[m["id"]] = ent
+            except Exception as e:
+                print(f"[Gaps] {m.get('name')}: {e}")
+        data[str(library_id)] = new
+        tmp = f + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, f)
+
+def _ranges_text(nums: list) -> str:
+    out = []; i = 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        out.append(str(nums[i]) if i == j else f"{nums[i]}\u2013{nums[j]}")
+        i = j + 1
+    return ", ".join(out)
+
 def prune_stale_integrity_issues(library_id: int, mangas: list) -> None:
     """Drops integrity issues for this library whose manga/chapter/volume no
     longer exists after a rescan — the exact same "item is gone" check Recheck
@@ -4330,6 +4415,21 @@ def get_integrity_issues_endpoint(request: Request):
     issues = load_integrity_issues()["issues"]
     return JSONResponse({"issues": issues, "count": len(issues)})
 
+@app.get("/api/admin/integrity/missing")
+def get_missing_issues_endpoint(request: Request):
+    """Missing whole chapters / volumes found by the last scan of each manga (see update_gap_issues)."""
+    err = auth.require_admin(request)
+    if err:
+        return err
+    out = []
+    for lib_id, mangas in load_gap_issues().items():
+        for manga_id, e in mangas.items():
+            for kind, key in (("chapter", "chapters"), ("volume", "volumes")):
+                if e.get(key):
+                    out.append({"id": f"{lib_id}:{manga_id}:{kind}", "library_id": int(lib_id), "manga_id": manga_id, "manga_name": e["name"],
+                                "kind": kind, "count": len(e[key]), "missing": _ranges_text(e[key])})
+    return JSONResponse({"issues": out, "count": len(out)})
+
 @app.post("/api/admin/integrity/recheck")
 async def recheck_integrity_issues_endpoint(request: Request):
     """Re-runs the check for whichever chapters/volumes the given issue_ids point
@@ -5007,6 +5107,7 @@ def run_scan(library_id: int, roots=None):
     # and wipe out every real issue instead of just the genuinely-gone ones.
     if any(os.path.exists(p) for p in raw_paths if p):
         prune_stale_integrity_issues(library_id, mangas)
+        update_gap_issues(library_id, mangas)
     _scan_running.discard(library_id)
     _scan_progress.pop(library_id, None)
     print(f"[Scan] Done. Saved to data.json.")

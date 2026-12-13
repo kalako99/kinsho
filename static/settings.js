@@ -378,6 +378,8 @@ createApp({
       // ── ADMIN: INTEGRITY ISSUES ──
       integrityIssues:      [],
       integrityIssueCount:  0,
+      issuesTab:            'corrupt',
+      missingIssues:        [],
       integrityRechecking:  false,   // Recheck All (bulk) in progress
       recheckingIssueId:    null,    // single-row Recheck currently in progress, if any
       integrityStatus:      { msg: '', type: '' },
@@ -537,6 +539,7 @@ createApp({
         await this.loadUserPermissions();
         await this.loadAdminStats();
         await this.loadIntegrityIssues();
+        await this.loadMissingIssues();
       }
       if (this.isLoggedIn) {
         // Not admin-gated -- regular users get the same progress bar, just
@@ -1722,6 +1725,16 @@ createApp({
     libraryName(libraryId) {
       const lib = this.libraries.find(l => l.id === libraryId);
       return lib ? lib.name : `Library ${libraryId}`;
+    },
+
+    async loadMissingIssues() {
+      try {
+        const res  = await fetch(apiUrl('/api/admin/integrity/missing'));
+        const data = await res.json();
+        this.missingIssues = data.issues || [];
+      } catch (e) {
+        console.error('Failed to load missing chapters:', e);
+      }
     },
 
     async loadIntegrityIssues() {
