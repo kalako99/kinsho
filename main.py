@@ -4171,6 +4171,15 @@ def _library_recently_written(lib: dict, roots=None) -> str | None:
                         return os.path.join(dirpath, f)
     return None
 
+def _auto_rescan_on(data) -> bool:
+    """The 12-hour automatic rescan. A saved choice always wins; with no saved choice it is OFF while folder watching works
+    (watching already catches every change, 2026-12-13) and ON where watching is not available (e.g. Windows) or switched off,
+    so a library never depends on clicking Reload."""
+    if "auto_rescan_enabled" in data:
+        return bool(data["auto_rescan_enabled"])
+    return not _library_watcher.status.startswith("watching")
+
+
 async def periodic_library_rescan():
     INTERVAL_SECONDS = 12 * 60 * 60
     while True:
@@ -4179,8 +4188,8 @@ async def periodic_library_rescan():
         await asyncio.sleep(next_boundary - now)
         try:
             data = load_app_data()
-            if not data.get("auto_rescan_enabled", True):
-                print("[AutoScan] Auto-rescan is disabled -- skipping this cycle.")
+            if not _auto_rescan_on(data):
+                print("[AutoScan] Auto-rescan is off -- skipping this cycle.")
                 continue
             libraries = data.get("libraries", [])
             for lib in libraries:
@@ -4190,7 +4199,7 @@ async def periodic_library_rescan():
                 # (run_scan is never interrupted once started), it just
                 # stops the remaining not-yet-started libraries in this
                 # same batch from beginning.
-                if not load_app_data().get("auto_rescan_enabled", True):
+                if not _auto_rescan_on(load_app_data()):
                     print("[AutoScan] Auto-rescan disabled mid-cycle -- letting any already-running scan finish, starting no more this cycle.")
                     break
                 lib_id = lib.get("id")
@@ -5121,7 +5130,7 @@ def get_settings(request: Request):
         "hide_admin_collections":   user_data.get("hide_admin_collections", False),
         "metadata_fetch_priority":  data.get("metadata_fetch_priority", "anilist"),
         "metadata_fetch_sources":   _metadata_sources(data),
-        "auto_rescan_enabled":      data.get("auto_rescan_enabled", True),
+        "auto_rescan_enabled":      _auto_rescan_on(data),
         "watch_folders_enabled":    data.get("watch_folders_enabled", True),
         "watch_folders_status":     _library_watcher.status,
         "google_books_key_set":     bool(data.get("google_books_api_key")),
