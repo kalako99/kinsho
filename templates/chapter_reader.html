@@ -1523,6 +1523,50 @@
         <span class="settings-toggle-slider"></span>
       </label>
     </div>
+    <div class="settings-row">
+      <span class="settings-row-label">Scroll with keys / controller</span>
+      <label class="settings-toggle">
+        <input type="checkbox" id="settingsKeyScrollToggle">
+        <span class="settings-toggle-slider"></span>
+      </label>
+    </div>
+    <div id="settingsKeyScrollWrap" style="display:none">
+      <div class="settings-row">
+        <span class="settings-row-label">Auto-scroll (press to start, press to stop)</span>
+        <label class="settings-toggle">
+          <input type="checkbox" id="settingsKeyAutoToggle">
+          <span class="settings-toggle-slider"></span>
+        </label>
+      </div>
+      <div class="settings-preload">
+        <span class="settings-preload-label">Normal speed</span>
+        <div class="settings-preload-right">
+          <input class="settings-preload-range" type="range" min="0.1" max="2" step="0.05" value="0.4" id="settingsKsSpeed">
+          <span class="settings-preload-value" id="settingsKsSpeedV"></span>
+        </div>
+      </div>
+      <div class="settings-preload">
+        <span class="settings-preload-label">Fast speed (press twice, hold)</span>
+        <div class="settings-preload-right">
+          <input class="settings-preload-range" type="range" min="0.5" max="6" step="0.1" value="1.6" id="settingsKsFast">
+          <span class="settings-preload-value" id="settingsKsFastV"></span>
+        </div>
+      </div>
+      <div class="settings-preload">
+        <span class="settings-preload-label">Time to reach normal speed</span>
+        <div class="settings-preload-right">
+          <input class="settings-preload-range" type="range" min="50" max="1500" step="10" value="250" id="settingsKsAcc">
+          <span class="settings-preload-value" id="settingsKsAccV"></span>
+        </div>
+      </div>
+      <div class="settings-preload">
+        <span class="settings-preload-label">Time to reach fast speed</span>
+        <div class="settings-preload-right">
+          <input class="settings-preload-range" type="range" min="50" max="1500" step="10" value="400" id="settingsKsAccFast">
+          <span class="settings-preload-value" id="settingsKsAccFastV"></span>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Preload radius (all source types) -->
@@ -2254,7 +2298,8 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
   // ── READER SETTINGS (loaded from admin, keyed by library tab) ──
   const readerSettings = Object.assign(
     { mode: 'long-strip', padding: false, direction: 'ltr', stripWidth: 100,
-      canvasBufferEnabled: false, canvasBufferMB: 500 },
+      canvasBufferEnabled: false, canvasBufferMB: 500,
+      keyScroll: false, keyAuto: false, ksSpeed: 0.4, ksFast: 1.6, ksAcc: 250, ksAccFast: 400 },
     (adminData.reader_settings_by_tab || {})[libraryId] || {}
   );
 
@@ -5174,6 +5219,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     cbUpdateBufferLabel();
     document.getElementById('settingsDarkPagesWrap').style.display = isDocSource ? '' : 'none';
     document.getElementById('settingsDarkPagesToggle').checked = darkPages;
+    ksSyncUI();
   }
 
   bbSettingsBtn.addEventListener('click', (e) => {
@@ -8125,6 +8171,169 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       }
     }
   }
+
+  // ── KEY / CONTROLLER SCROLLING, long strip only (2026-12-15, user) ──
+  // For when the BLE scroller's battery is flat. Switch "Scroll with keys / controller" in the long-strip settings reveals 4 sliders.
+  // Right/Down arrows scroll down while held, Left/Up scroll up (a controller's D-pad the same); press twice (within 0.3 s) and hold the
+  // second press = fast speed; an analog stick scrolls at a speed that grows with how far it is pushed. Speeds are in SCREENS per second
+  // (same feel on every device); the sliders "time to reach speed" are the acceleration. Releasing stops within 8% of a screen height
+  // (constant deceleration), so a speech bubble never slides off. Optional auto-scroll: a press starts, the next press stops (two presses
+  // within 0.3 s = fast). Stops on blur / hidden tab / controller unplugged / the user touching, clicking or wheeling the strip.
+  const KS_DOUBLE_MS = 300, KS_STOP_SCREENS = 0.08;
+  const ksSet = (k, d) => { const v = Number(readerSettings[k]); return Number.isFinite(v) && v > 0 ? v : d; };
+  const ksOn = () => !!readerSettings.keyScroll && readerSettings.mode === 'long-strip';
+  const ksKeyDir = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 };
+  const ksHeld = new Set();                       // keys down now
+  let ksGp = { 1: false, '-1': false }, ksStick = 0, ksGpConnected = false;
+  const ksPrev = { 1: false, '-1': false }, ksLastRel = { 1: 0, '-1': 0 }, ksFastHeld = { 1: false, '-1': false };
+  const ksAuto = { dir: 0, fast: false, t: 0 };
+  let ksCur = 0;                                  // current speed, screens/s (signed)
+  let ksDecel = 0;                                // constant deceleration chosen when a release starts (screens/s²)
+  let ksRunning = false, ksLast = 0, ksPos = null;
+
+  function ksActive(dir) {
+    for (const k of ksHeld) if (ksKeyDir[k] === dir) return true;
+    return !!ksGp[dir];
+  }
+  function ksStopAll(now) {
+    ksHeld.clear(); ksGp = { 1: false, '-1': false }; ksStick = 0;
+    ksPrev[1] = ksPrev[-1] = false; ksFastHeld[1] = ksFastHeld[-1] = false;
+    ksAuto.dir = 0; ksAuto.fast = false;
+  }
+  // Called after every change of what is held: finds new presses / releases.
+  function ksRecompute() {
+    const now = performance.now();
+    for (const dir of [1, -1]) {
+      const a = ksActive(dir);
+      if (a && !ksPrev[dir]) {                     // a new press
+        if (readerSettings.keyAuto) {
+          if (ksAuto.dir === 0) { ksAuto.dir = dir; ksAuto.fast = false; ksAuto.t = now; }
+          else if (ksAuto.dir === dir && !ksAuto.fast && now - ksAuto.t <= KS_DOUBLE_MS) ksAuto.fast = true;
+          else { ksAuto.dir = 0; ksAuto.fast = false; }
+        } else {
+          ksFastHeld[dir] = now - ksLastRel[dir] <= KS_DOUBLE_MS;
+        }
+      } else if (!a && ksPrev[dir]) { ksLastRel[dir] = now; ksFastHeld[dir] = false; }
+      ksPrev[dir] = a;
+    }
+    ksEnsureLoop();
+  }
+  function ksTarget() {                            // -> {v: screens/s, accMs}
+    const N = ksSet('ksSpeed', 0.4), Fs = ksSet('ksFast', 1.6), aN = ksSet('ksAcc', 250), aF = ksSet('ksAccFast', 400);
+    if (ksAuto.dir) return { v: ksAuto.dir * (ksAuto.fast ? Fs : N), acc: ksAuto.fast ? aF : aN };
+    const net = (ksActive(1) ? 1 : 0) - (ksActive(-1) ? 1 : 0);
+    if (net) { const f = ksFastHeld[net]; return { v: net * (f ? Fs : N), acc: f ? aF : aN }; }
+    if (ksStick) return { v: Math.sign(ksStick) * Fs * ksStick * ksStick, acc: aN };
+    return { v: 0, acc: aN };
+  }
+  function ksPollGamepad() {
+    if (!ksGpConnected) return;
+    let up = false, down = false, st = 0;
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    for (const p of pads) {
+      if (!p) continue;
+      const b = p.buttons || [];
+      if (b[12] && b[12].pressed) up = true;
+      if (b[14] && b[14].pressed) up = true;
+      if (b[13] && b[13].pressed) down = true;
+      if (b[15] && b[15].pressed) down = true;
+      for (const ai of [1, 3]) {
+        const v = (p.axes && p.axes[ai]) || 0, av = Math.abs(v);
+        if (av > 0.18) { const d = Math.sign(v) * Math.min(1, (av - 0.18) / 0.77); if (Math.abs(d) > Math.abs(st)) st = d; }
+      }
+    }
+    const changed = up !== !!ksGp[-1] || down !== !!ksGp[1];
+    ksGp = { 1: down, '-1': up }; ksStick = st;
+    if (changed) ksRecompute();
+  }
+  function ksEnsureLoop() {
+    if (ksRunning || !ksOn()) return;
+    ksRunning = true; ksLast = performance.now(); ksPos = null;
+    window.__kinshoBleMoving = true;
+    requestAnimationFrame(ksLoop);
+  }
+  function ksLoop(now) {
+    const dt = Math.min((now - ksLast) / 1000, 0.1); ksLast = now;
+    if (!ksOn()) { ksStopAll(); }
+    ksPollGamepad();
+    const t = ksTarget();
+    let tv = t.v;
+    if (ksCur !== 0 && tv !== 0 && Math.sign(tv) !== Math.sign(ksCur)) tv = 0;   // reversing: stop first
+    if (Math.abs(tv) > Math.abs(ksCur) + 1e-6) {                  // speeding up: reach the target in "acc" ms
+      ksDecel = 0;
+      const a = Math.abs(tv) / (Math.max(t.acc, 30) / 1000);
+      ksCur += Math.sign(tv) * Math.min(a * dt, Math.abs(tv) - Math.abs(ksCur) * (Math.sign(tv) === Math.sign(ksCur) ? 1 : 0));
+      if (Math.abs(ksCur) > Math.abs(tv)) ksCur = tv;
+    } else if (Math.abs(tv) < Math.abs(ksCur) - 1e-6) {           // slowing down / stopping: within 8% of a screen
+      if (!ksDecel) ksDecel = Math.max(ksCur * ksCur / (2 * KS_STOP_SCREENS), 4);
+      const dv = ksDecel * dt;
+      if (Math.abs(ksCur) - dv <= Math.abs(tv)) { ksCur = tv; ksDecel = 0; }
+      else ksCur -= Math.sign(ksCur) * dv;
+    } else { ksCur = tv; ksDecel = 0; }
+    if (ksCur !== 0) {
+      if (ksPos === null || Math.abs(reader.scrollTop - ksPos) > 3) ksPos = reader.scrollTop;
+      ksPos += ksCur * reader.clientHeight * dt;
+      reader.scrollTop = ksPos;
+    } else ksPos = null;
+    const idle = ksCur === 0 && tv === 0 && !ksAuto.dir && !ksHeld.size && !ksStick && !(ksGpConnected && ksOn());
+    if (idle || !ksOn() && ksCur === 0) { ksRunning = false; ksPos = null; window.__kinshoBleMoving = false; return; }
+    requestAnimationFrame(ksLoop);
+  }
+  document.addEventListener('keydown', (e) => {
+    if (!ksOn() || !(e.key in ksKeyDir)) return;
+    const el = e.target, tag = el && el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (el && el.isContentEditable)) return;
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    if (document.body.classList.contains('erase-open') || bmPicking) return;
+    e.preventDefault();
+    if (e.repeat || ksHeld.has(e.key)) return;
+    ksHeld.add(e.key); ksRecompute();
+  });
+  document.addEventListener('keyup', (e) => {
+    if (e.key in ksKeyDir && ksHeld.delete(e.key)) ksRecompute();
+  });
+  const ksReset = () => { if (ksHeld.size || ksAuto.dir || ksGp[1] || ksGp[-1] || ksStick) { ksStopAll(); ksEnsureLoop(); } };
+  window.addEventListener('blur', ksReset);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) ksReset(); });
+  window.addEventListener('pagehide', ksReset);
+  ['touchstart', 'mousedown', 'wheel'].forEach(evt => reader.addEventListener(evt, () => { if (ksAuto.dir) { ksAuto.dir = 0; ksAuto.fast = false; } }, { passive: true }));
+  window.addEventListener('gamepadconnected', () => { ksGpConnected = true; ksEnsureLoop(); });
+  window.addEventListener('gamepaddisconnected', () => {
+    const any = (navigator.getGamepads ? [...navigator.getGamepads()] : []).some(Boolean);
+    ksGpConnected = any; ksGp = { 1: false, '-1': false }; ksStick = 0; ksRecompute();
+  });
+  if (navigator.getGamepads && [...navigator.getGamepads()].some(Boolean)) ksGpConnected = true;
+
+  // Settings rows
+  var ksFmt = { settingsKsSpeedV: v => (+v).toFixed(2) + ' screens/s', settingsKsFastV: v => (+v).toFixed(1) + ' screens/s',
+                  settingsKsAccV: v => (v / 1000).toFixed(2) + ' s', settingsKsAccFastV: v => (v / 1000).toFixed(2) + ' s' };
+  var ksSliders = [['settingsKsSpeed', 'ksSpeed', 'settingsKsSpeedV', 0.4], ['settingsKsFast', 'ksFast', 'settingsKsFastV', 1.6],
+                     ['settingsKsAcc', 'ksAcc', 'settingsKsAccV', 250], ['settingsKsAccFast', 'ksAccFast', 'settingsKsAccFastV', 400]];
+  function ksSyncUI() {
+    const isLong = readerSettings.mode === 'long-strip';
+    if (!ksSliders) return;   // syncSettingsUI runs once before this block has been reached
+    const tg = document.getElementById('settingsKeyScrollToggle'); if (!tg) return;
+    tg.checked = !!readerSettings.keyScroll;
+    document.getElementById('settingsKeyScrollWrap').style.display = isLong && readerSettings.keyScroll ? '' : 'none';
+    document.getElementById('settingsKeyAutoToggle').checked = !!readerSettings.keyAuto;
+    for (const [id, key, vid, def] of ksSliders) {
+      const v = ksSet(key, def); document.getElementById(id).value = v; document.getElementById(vid).textContent = ksFmt[vid](v);
+    }
+  }
+  document.getElementById('settingsKeyScrollToggle').addEventListener('change', (e) => {
+    readerSettings.keyScroll = e.target.checked; if (!e.target.checked) { ksStopAll(); }
+    ksSyncUI(); ksEnsureLoop(); saveReaderSettings();
+  });
+  document.getElementById('settingsKeyAutoToggle').addEventListener('change', (e) => {
+    readerSettings.keyAuto = e.target.checked; ksAuto.dir = 0; ksAuto.fast = false; saveReaderSettings();
+  });
+  for (const [id, key, vid] of ksSliders) {
+    document.getElementById(id).addEventListener('input', (e) => {
+      readerSettings[key] = Number(e.target.value); document.getElementById(vid).textContent = ksFmt[vid](Number(e.target.value));
+      clearTimeout(ksSliders._t); ksSliders._t = setTimeout(saveReaderSettings, 400);
+    });
+  }
+  ksSyncUI();
 
   // ── READING PROGRESS TRACKING ──
 
