@@ -4450,7 +4450,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     } catch (e) {
       const n = (seamFails.get(key) || 0) + 1;  // two failures: no seam for this pair
       seamFails.set(key, n);
-      if (n >= 2) seamState.set(key, { diff: false });
+      if (n >= 4) seamState.set(key, { diff: false });   // four failures (was two): a slow first load no longer cancels a pair for the whole session
       dbg('[seam] ' + key + ' failed: ' + e);
     } finally { _seamBusy = false; }
     const newSt = seamState.get(key);
@@ -4462,11 +4462,13 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
 
   // Heights change only while the reader is still: a reflow in the middle of a BLE / key scroll moved the strip under the scroller
   // (it lost its place, 2026-12-20). The pending one is applied by _seamTick as soon as scrolling has stopped for 0.3 s.
-  let _seamReflowPending = false, _lastScrollAt = 0;
+  let _seamReflowPending = false, _seamPendingSince = 0, _lastScrollAt = 0;
   reader.addEventListener('scroll', () => { _lastScrollAt = performance.now(); }, { passive: true });
   function _seamScrolling() { return !!window.__kinshoBleMoving || performance.now() - _lastScrollAt < 300; }
+  // Postponed only briefly: 2026-12-20 the first version waited for a full stop, and a reader who scrolls without pausing (BLE scroller,
+  // keys) reached the chapter change with no gradient at all. The reflow anchors on the real position, so after 1.2 s it is applied anyway.
   function _seamReflowWhenIdle() {
-    if (_seamScrolling()) { _seamReflowPending = true; return; }
+    if (_seamScrolling()) { if (!_seamReflowPending) _seamPendingSince = performance.now(); _seamReflowPending = true; return; }
     _seamReflowPending = false; _seamReflow();
   }
   // New colours on the bands already on screen (no geometry change).
@@ -4509,7 +4511,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
 
   // Looks around the reading position for the nearest chapter change not yet read.
   function _seamTick() {
-    if (_seamReflowPending && !_seamScrolling()) { _seamReflowPending = false; _seamReflow(); }
+    if (_seamReflowPending && (!_seamScrolling() || performance.now() - _seamPendingSince > 1200)) { _seamReflowPending = false; _seamReflow(); }
     if (_seamBusy || document.hidden || readerSettings.mode !== 'long-strip' || manifest.length < 2) return;
     const c = firstIndexAfter(virtualY);
     for (let d = 0; d <= SEAM_AHEAD; d++) {
@@ -4524,7 +4526,8 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       }
     }
   }
-  setInterval(_seamTick, 800);
+  setInterval(_seamTick, 400);
+  window.__kinshoSeamDebug = () => ({ states: [...seamState].map(([k, v]) => [k, !!v.diff, !!v.stale]), fails: [...seamFails], pending: _seamReflowPending, scrolling: _seamScrolling(), mode: readerSettings.mode, cb: !!(readerSettings.canvasBufferEnabled && cbActive) });
 
   // ── JUMP TO OPENING CHAPTER ──
   // globalY is computed from dims.json synchronously — materialize the
