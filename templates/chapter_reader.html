@@ -4384,7 +4384,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       c.width = SEAM_COLS; c.height = SEAM_ROWS;
       seamEl.appendChild(c);
     }
-    if (c._seamKey !== entry.seamKey) { _drawSeam(c, st); c._seamKey = entry.seamKey; }
+    if (c._seamSt !== st) { _drawSeam(c, st); c._seamSt = st; }      // keyed by the state object: a recomputed seam (after an erase) is redrawn
   }
 
   // A small canvas the browser stretches smoothly: per column a smoothstep
@@ -4442,6 +4442,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
   async function _seamCompute(i) {
     const a = manifest[i], b = manifest[i + 1];
     const key = a.chapterId + '|' + b.chapterId;
+    const oldSt = seamState.get(key);
     _seamBusy = true;
     try {
       const [ca, cb] = await Promise.all([_seamEdge(a, true), _seamEdge(b, false)]);
@@ -4452,7 +4453,29 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       if (n >= 2) seamState.set(key, { diff: false });
       dbg('[seam] ' + key + ' failed: ' + e);
     } finally { _seamBusy = false; }
-    if (seamState.get(key)?.diff) _seamReflow();
+    const newSt = seamState.get(key);
+    if (newSt !== oldSt) {
+      if (!!(oldSt && oldSt.diff) !== !!(newSt && newSt.diff)) _seamReflowWhenIdle();     // the band appeared / went away: heights change
+      else if (newSt && newSt.diff) _seamRepaint();                                       // same height, new colours (the pages were edited)
+    }
+  }
+
+  // Heights change only while the reader is still: a reflow in the middle of a BLE / key scroll moved the strip under the scroller
+  // (it lost its place, 2026-12-20). The pending one is applied by _seamTick as soon as scrolling has stopped for 0.3 s.
+  let _seamReflowPending = false, _lastScrollAt = 0;
+  reader.addEventListener('scroll', () => { _lastScrollAt = performance.now(); }, { passive: true });
+  function _seamScrolling() { return !!window.__kinshoBleMoving || performance.now() - _lastScrollAt < 300; }
+  function _seamReflowWhenIdle() {
+    if (_seamScrolling()) { _seamReflowPending = true; return; }
+    _seamReflowPending = false; _seamReflow();
+  }
+  // New colours on the bands already on screen (no geometry change).
+  function _seamRepaint() {
+    if (readerSettings.canvasBufferEnabled && cbActive) {
+      for (const slot of cbPages) if (slot.globalIdx !== -1) _fillSeam(slot.seamEl, manifest[slot.globalIdx]);
+    } else {
+      for (let i = windowLo; i <= windowHi; i++) { const s = slotPool[i - windowLo]; if (s && manifest[i] && manifest[i].seamH) _fillSeam(s.el.querySelector(':scope > .chapter-seam'), manifest[i]); }
+    }
   }
 
   // A seam was just added: recompute the geometry and keep what the reader is
@@ -4460,8 +4483,9 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
   // height), then give the slots their new heights.
   function _seamReflow() {
     if (readerSettings.mode !== 'long-strip' || manifest.length === 0) return;
-    const anchorIdx = firstIndexAfter(virtualY);
-    const offset = virtualY - manifest[anchorIdx].globalY;
+    const vy = reader.scrollTop + coordOffset;                 // the real position now (virtualY lags a frame behind while scrolling)
+    const anchorIdx = firstIndexAfter(vy);
+    const offset = vy - manifest[anchorIdx].globalY;
     recomputeGeometry(readerSettings.padding, currentLongStripEffectiveW());
     if (readerSettings.canvasBufferEnabled && cbActive) {
       for (const slot of cbPages) {
@@ -4485,6 +4509,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
 
   // Looks around the reading position for the nearest chapter change not yet read.
   function _seamTick() {
+    if (_seamReflowPending && !_seamScrolling()) { _seamReflowPending = false; _seamReflow(); }
     if (_seamBusy || document.hidden || readerSettings.mode !== 'long-strip' || manifest.length < 2) return;
     const c = firstIndexAfter(virtualY);
     for (let d = 0; d <= SEAM_AHEAD; d++) {
@@ -4492,7 +4517,8 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
         if (i < 0 || i + 1 >= manifest.length) continue;
         const a = manifest[i], b = manifest[i + 1];
         if (a.chapterId === b.chapterId || a.seg !== b.seg) continue;
-        if (seamState.has(a.chapterId + '|' + b.chapterId)) continue;
+        const known = seamState.get(a.chapterId + '|' + b.chapterId);
+        if (known && !known.stale) continue;                  // stale = the pages were edited (Lasso): read the edges again
         _seamCompute(i);
         return;
       }
@@ -7757,6 +7783,8 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     refreshBtn.disabled = true;
     refreshBtn.classList.add('spinning');
     try {
+      for (const st of seamState.values()) st.stale = true;      // edited pages: every chapter-seam gradient is recomputed when it comes near (the old one stays until then)
+      seamFails.clear();
       const fresh = await apiFetch(`/api/manga/${libraryId}/${mangaId}/dims`);
       // dims is `const` (destructured at boot) -- every closure in this
       // file already holds THIS object by reference, so replacing its
@@ -9200,11 +9228,41 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
           const y = rd ? Math.round(rd.scrollTop) : 0;
           still = (y === last && (want <= 0 || y > 0)) ? still + 1 : 0;
           last = y;
-          if (still >= 3 || n > 60) { clearInterval(iv); openBtn.click(); }
-        }, 400);
+          if (still >= 3 || n > 160) { clearInterval(iv); openBtn.click(); }
+        }, 150);
       })();
     }).catch(() => {});
 
+    // Chapter border rule (2026-12-20): inside a chapter the selection may cross page seams (one long picture), but it stops at
+    // the border to the next / previous chapter: the page where the drag STARTED decides which chapter it belongs to.
+    function anchorChapter(r, bx) {
+      if (readerSettings.mode === 'single-page' || !bx.length || r.ay === undefined) return null;
+      let best = null, bd = Infinity;
+      for (const b of bx) {
+        const d = r.ay < b.top ? b.top - r.ay : (r.ay > b.top + b.height ? r.ay - (b.top + b.height) : 0);
+        if (d < bd) { bd = d; best = b; }
+      }
+      return best;
+    }
+    function limitToChapter(r, bx, move) {
+      const st = anchorChapter(r, bx);
+      if (!st) return;
+      const mine = bx.filter(b => b.e.chapterId === st.e.chapterId);
+      const first = mine[0], last = mine[mine.length - 1];
+      const nextB = bx.find(b => b.idx === last.idx + 1), prevB = bx.find(b => b.idx === first.idx - 1);
+      const top = (prevB && prevB.e.chapterId !== st.e.chapterId) ? first.top : -Infinity;
+      const bot = (nextB && nextB.e.chapterId !== st.e.chapterId) ? last.top + last.height : Infinity;
+      if (top === -Infinity && bot === Infinity) return;
+      if (move && r.h <= bot - top) { r.y = Math.min(Math.max(r.y, top), bot - r.h); return; }
+      const y0 = Math.max(r.y, top), y1 = Math.min(r.y + r.h, bot);
+      if (y1 - y0 >= 1) { r.y = y0; r.h = y1 - y0; }
+    }
+    // the parts of one selection: only the pages of the chapter it started in
+    function partsOf(r, bx) {
+      const parts = toParts(r, bx);
+      const st = anchorChapter(r, bx);
+      return st ? parts.filter(p => p.unit_id === st.e.chapterId) : parts;
+    }
     function place(r) {
       r.el.style.left = r.x + 'px'; r.el.style.top = r.y + 'px';
       r.el.style.width = r.w + 'px'; r.el.style.height = r.h + 'px';
@@ -9234,7 +9292,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     async function preview(r) {
       clearPreview(r);
       if (r.w < MIN || r.h < MIN) return;
-      const parts = toParts(r, pageBoxes());
+      const parts = partsOf(r, pageBoxes());
       if (!parts.length) { barText.textContent = 'This area is ' + whyNoPage(r); console.warn('[erase]', whyNoPage(r)); return; }
       const token = r.token;
       r.loading = true; r.el.classList.add('loading'); updateGo();
@@ -9274,7 +9332,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       mode: readerSettings.mode, inner: [innerWidth, innerHeight], slots: slotPool.length, windowLo,
       slotRects: slotPool.slice(0, 8).map(s => { const b = s.el.getBoundingClientRect(); return [Math.round(b.left), Math.round(b.top), Math.round(b.width), Math.round(b.height)]; }),
       boxes: pageBoxes().map(b => ({ idx: b.idx, ch: b.e.chapterId, p: b.e.localIdx, nat: b.nat, box: [b.left, b.top, b.width, b.height].map(Math.round) })),
-      rects: rects.map(r => ({ r: [r.x, r.y, r.w, r.h].map(Math.round), parts: toParts(r, pageBoxes()).map(stripScreen) })),
+      rects: rects.map(r => ({ r: [r.x, r.y, r.w, r.h].map(Math.round), parts: partsOf(r, pageBoxes()).map(stripScreen) })),
     });
     function addRect(x, y) {
       const el = document.createElement('div');
@@ -9341,8 +9399,9 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       const t = ev.target;
       const rectEl = t.closest && t.closest('.erase-rect');
       const r = rectEl ? rects.find(q => q.el === rectEl) : null;
-      if (r) { drag = { mode: t.dataset.h || 'move', r, o: { x: r.x, y: r.y, w: r.w, h: r.h } }; clearPreview(r); }
-      else drag = { mode: 'new', r: addRect(ev.clientX, ev.clientY) };
+      if (r) { drag = { mode: t.dataset.h || 'move', r, o: { x: r.x, y: r.y, w: r.w, h: r.h, ay: r.ay } }; clearPreview(r); }
+      else { drag = { mode: 'new', r: addRect(ev.clientX, ev.clientY) }; drag.r.ay = ev.clientY; }
+      drag.boxes = pageBoxes();                                // the overlay stops the scrolling: the pages stay where they are during the drag
       drag.id = ev.pointerId; drag.sx = ev.clientX; drag.sy = ev.clientY;
       bar.classList.add('drawing');
       try { overlay.setPointerCapture(ev.pointerId); } catch (e) {}
@@ -9360,6 +9419,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
       } else if (drag.mode === 'move') {
         r.x = Math.max(ob.left, Math.min(W - o.w, o.x + dx));
         r.y = Math.max(ob.top, Math.min(H - o.h, o.y + dy));
+        r.ay = o.ay + (r.y - o.y);
       } else {
         let x0 = o.x, y0 = o.y, x1 = o.x + o.w, y1 = o.y + o.h;
         if (drag.mode.includes('w')) x0 += dx;
@@ -9369,6 +9429,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
         r.x = Math.min(x0, x1); r.y = Math.min(y0, y1);
         r.w = Math.abs(x1 - x0); r.h = Math.abs(y1 - y0);
       }
+      limitToChapter(r, drag.boxes || [], drag.mode === 'move');
       place(r);
       updateGo();
     });
@@ -9468,7 +9529,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     goBtn.addEventListener('click', async () => {
       if (running) return;
       const boxes = pageBoxes();
-      const selections = rects.filter(r => r.w >= MIN && r.h >= MIN).map(r => toParts(r, boxes).map(stripScreen)).filter(p => p.length);
+      const selections = rects.filter(r => r.w >= MIN && r.h >= MIN).map(r => partsOf(r, boxes).map(stripScreen)).filter(p => p.length);
       if (!selections.length) { barText.textContent = 'The areas are ' + whyNoPage(rects[0] || { x: 0, y: 0, w: 0, h: 0 }); return; }
       const n = selections.length;
       const edgesOnly = edgesBtn.getAttribute('aria-pressed') === 'true';
@@ -9501,7 +9562,7 @@ window.__DARK_PAGES__ = {{ dark_pages | default(false) | tojson }};
     saveBtn.addEventListener('click', async () => {
       if (running) return;
       const boxes = pageBoxes();
-      const selections = rects.filter(r => r.w >= MIN && r.h >= MIN).map(r => toParts(r, boxes).map(stripScreen)).filter(p => p.length);
+      const selections = rects.filter(r => r.w >= MIN && r.h >= MIN).map(r => partsOf(r, boxes).map(stripScreen)).filter(p => p.length);
       if (!selections.length) { barText.textContent = 'The areas are ' + whyNoPage(rects[0] || { x: 0, y: 0, w: 0, h: 0 }); return; }
       running = true; updateGo();
       barText.textContent = 'Saving…';
