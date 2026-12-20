@@ -652,7 +652,7 @@
         class="nav-item"
         :class="{ active: activeSection === 'issues', 'nav-item-alert': integrityIssueCount + missingIssues.length > 0 }"
         @click="activeSection = 'issues'; loadIntegrityIssues(); loadMissingIssues();"
-      >Issues<span v-if="integrityIssueCount + missingIssues.length > 0" class="nav-item-count">{{ integrityIssueCount + missingIssues.length }}</span></button>
+      >Issues<span v-if="integrityIssueCount + missingIssues.length > 0" class="nav-item-count" v-text="integrityIssueCount + missingIssues.length"></span></button>
     </nav>
 
     <div class="settings-content">
@@ -1597,8 +1597,8 @@
     <div class="section-label">Issues <span class="info-tip" tabindex="0" role="button" aria-label="What is this?" data-tip="Corrupted: damaged files found by an automatic check, which only runs while nobody is reading. Fix or replace the file, then press Recheck to clear it. Missing: whole chapters or volumes that are absent between the lowest and the highest number a manga has, found by each scan; add the file and scan again to clear it."><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="11" x2="12" y2="16.5"/><circle cx="12" cy="7.6" r="0.9" fill="currentColor" stroke="none"/></svg></span></div>
 
     <div style="display:flex; gap:8px; margin-bottom:14px;">
-      <button class="btn" :class="{ 'btn-primary': issuesTab === 'corrupt' }" @click="issuesTab = 'corrupt'">Corrupted<span v-if="integrityIssueCount > 0" class="nav-item-count" style="margin-left:6px;">{{ integrityIssueCount }}</span></button>
-      <button class="btn" :class="{ 'btn-primary': issuesTab === 'missing' }" @click="issuesTab = 'missing'; loadMissingIssues();">Missing<span v-if="missingIssues.length > 0" class="nav-item-count" style="margin-left:6px;">{{ missingIssues.length }}</span></button>
+      <button class="btn" :class="{ 'btn-primary': issuesTab === 'corrupt' }" @click="issuesTab = 'corrupt'">Corrupted<span v-if="integrityIssueCount > 0" class="nav-item-count" style="margin-left:6px;" v-text="integrityIssueCount"></span></button>
+      <button class="btn" :class="{ 'btn-primary': issuesTab === 'missing' }" @click="issuesTab = 'missing'; loadMissingIssues();">Missing<span v-if="missingIssues.length > 0" class="nav-item-count" style="margin-left:6px;" v-text="missingIssues.length"></span></button>
     </div>
 
     <template v-if="issuesTab === 'missing'">
