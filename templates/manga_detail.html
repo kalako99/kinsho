@@ -1947,6 +1947,7 @@ createApp({
       readCount:            0,
       lastChapterId:        null,
       lastPage:             0,
+      lastTop:              null,   // {chapter_id, page, frac}: the spot at the screen top (Continue reading height)
       // selection mode (long-press or drag over chapter rows to
       // multi-select, then "Check as Read" -- like Android's file manager)
       selectionMode:        false,
@@ -2211,6 +2212,7 @@ createApp({
         this.readChapterIds  = new Set(data.completed_chapter_ids || []);
         this.lastChapterId   = data.last_chapter_id || null;
         this.lastPage        = data.last_page || 0;
+        this.lastTop         = data.last_top || null;
         this.lastRead      = data.last_read || null;
         this.avgUnitSeconds   = data.avg_unit_seconds || null;
         this.avgToHereSeconds = data.avg_to_here_seconds || null;
@@ -2426,7 +2428,10 @@ createApp({
     startReading() {
       if (!this.manga || !this.manga.chapters || this.manga.chapters.length === 0) return;
       if (this.lastChapterId) {
-        window.location.href = `/manga/${this.libraryId}/${this.mangaId}/chapter/${this.lastChapterId}?page=${this.lastPage}`;
+        const t = this.lastTop;
+        window.location.href = t
+          ? `/manga/${this.libraryId}/${this.mangaId}/chapter/${t.chapter_id}?page=${t.page}` + (t.frac > 0.005 ? `&frac=${t.frac}` : '')
+          : `/manga/${this.libraryId}/${this.mangaId}/chapter/${this.lastChapterId}?page=${this.lastPage}`;
       } else {
         const first = this.manga.chapters[0];
         window.location.href = `/manga/${this.libraryId}/${this.mangaId}/chapter/${first.id}`;

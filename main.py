@@ -8190,6 +8190,15 @@ async def save_reading_progress(request: Request):
     chapter_id  = body.get("chapter_id")
     page        = body.get("page", 0)
     completed_chapter_id = body.get("completed_chapter_id")
+    # The spot at the top of the screen (2026-12-24): where Continue reading reopens. Absent (older app / reader) = cleared, so a
+    # stale spot never outlives a newer page-only save.
+    last_top = None
+    try:
+        if body.get("top_chapter_id") is not None and body.get("top_page") is not None:
+            last_top = {"chapter_id": str(body["top_chapter_id"]), "page": max(0, int(body["top_page"])),
+                        "frac": round(max(0.0, min(0.999, float(body.get("top_frac") or 0))), 4)}
+    except (TypeError, ValueError):
+        last_top = None
 
     if not library_id or not manga_id:
         return JSONResponse({"ok": False, "error": "Missing library_id or manga_id"}, status_code=400)
@@ -8244,6 +8253,8 @@ async def save_reading_progress(request: Request):
             entry["last_read"]        = datetime.now().isoformat()
             entry["last_volume_id"]   = chapter_id
             entry["last_page"]        = page
+            if last_top: entry["last_top"] = last_top
+            else: entry.pop("last_top", None)
             if source_name:
                 entry["last_volume_name"] = source_name
             if chapter_id:
@@ -8298,6 +8309,8 @@ async def save_reading_progress(request: Request):
             entry["last_read"]       = datetime.now().isoformat()
             entry["last_chapter_id"] = chapter_id
             entry["last_page"]       = page
+            if last_top: entry["last_top"] = last_top
+            else: entry.pop("last_top", None)
             if source_name:
                 entry["last_chapter_name"] = source_name
         if manga_name:
@@ -8644,6 +8657,7 @@ def get_manga_reading_history(request: Request, library_id: int, manga_id: str):
             "completed_volume_ids": completed_ids,
             "last_volume_id":       entry.get("last_volume_id"),
             "last_page":            entry.get("last_page", 0),
+            "last_top":             entry.get("last_top"),
             "last_read_at":         last_read_at,
             "volume_pages":         volume_pages,
             **timing,
@@ -8653,6 +8667,7 @@ def get_manga_reading_history(request: Request, library_id: int, manga_id: str):
             "completed_chapter_ids": completed_ids,
             "last_chapter_id":       entry.get("last_chapter_id"),
             "last_page":             entry.get("last_page", 0),
+            "last_top":              entry.get("last_top"),
             "last_read_at":          last_read_at,
             **timing,
         })

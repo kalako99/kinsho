@@ -2020,6 +2020,7 @@ createApp({
       // reading progress
       lastVolumeId:         null,
       lastPage:             0,
+      lastTop:              null,   // {chapter_id, page, frac}: the spot at the screen top (Continue reading height)
       readVolumeIds:        new Set(),
       lastRead:             null,
       avgUnitSeconds:       null,
@@ -2229,6 +2230,7 @@ createApp({
         const data = await res.json();
         this.lastVolumeId  = data.last_volume_id || null;
         this.lastPage      = data.last_page || 0;
+        this.lastTop       = data.last_top || null;
         this.readVolumeIds = new Set(data.completed_volume_ids || []);
         this.volumePages   = data.volume_pages || {};
         this.lastRead      = data.last_read || null;
@@ -2267,7 +2269,10 @@ createApp({
     startReading() {
       if (!this.manga || !this.manga.volumes || this.manga.volumes.length === 0) return;
       if (this.lastVolumeId) {
-        window.location.href = `/manga/${this.libraryId}/${this.mangaId}/volume/${this.lastVolumeId}?page=${this.lastPage}`;
+        const t = this.lastTop;
+        window.location.href = t
+          ? `/manga/${this.libraryId}/${this.mangaId}/volume/${t.chapter_id}?page=${t.page}` + (t.frac > 0.005 ? `&frac=${t.frac}` : '')
+          : `/manga/${this.libraryId}/${this.mangaId}/volume/${this.lastVolumeId}?page=${this.lastPage}`;
       } else {
         const first = this.manga.volumes[0];
         window.location.href = `/manga/${this.libraryId}/${this.mangaId}/volume/${first.id}`;
